@@ -68,8 +68,8 @@
 
 | 申请入口 | 免费后缀与申请方法 |
 | --- | --- |
-| [DigitalPlat One](https://domain.digitalplat.org/) | `.qzz.io` `.dpdns.org`<br>点 **Register a domain**，输入想用的名字。 |
 | [KataBump](https://katabump.com/en/free-domain) | `.kdns.fr`<br>登录后进入 **Domains** 申请。 |
+| [DigitalPlat One](https://domain.digitalplat.org/) | `.qzz.io` `.dpdns.org`<br>点 **Register a domain**，输入想用的名字。 |
 
 可选后缀和续期时间以申请页面为准。领到域名后，记得设个续期提醒。
 
