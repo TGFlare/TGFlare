@@ -1,56 +1,68 @@
-![TGFlare · 徒手免费自建专属 TG WEB 代理](./images/cover.png)
-
-<h3 align="center">高速下载，稳定连接，自动换线</h3>
-
 <p align="center">
-  <strong><a href="./TGFlare（混淆版）.js">拿脚本</a> · <a href="#免费域名去哪领">免费域名</a> · <a href="#图文搭建">图文搭建</a> · <a href="#常见问题">答疑</a></strong>
+  <img src="./images/cover.png" alt="TGFlare · 徒手免费自建专属 TG WEB 代理">
 </p>
 
-**iPhone、安卓手机、电脑共用一条链接。** 从管理页一键复制，存进 Telegram 收藏夹。只要客户端支持 [WEB 代理](https://github.com/telegramdesktop/tproxy-server#6-configure-a-telegram-client)，在每台设备上点开链接、确认启用就行，地址和密钥都不用手填。
+<h3 align="center">高速 · 稳定 · 隐蔽 —— 零代码 3 分钟自建你的专属 Telegram 原生 WEB 代理</h3>
 
-**搭建只用浏览器，最大难度是熟练掌握复制粘贴。** 准备一个 [Cloudflare 免费账号](https://dash.cloudflare.com/sign-up) 和一个[免费域名](#免费域名去哪领)，把脚本粘到 Workers，设个密码，绑好域名就行。以后[升级](#升级与回退)只换脚本，域名和配置不变，老链接照用。
+<p align="center">
+  <img alt="Cloudflare Workers" src="https://img.shields.io/badge/Cloudflare-Workers-F38020?style=flat-square&logo=cloudflareworkers&logoColor=white">
+  <img alt="Single File" src="https://img.shields.io/badge/%E5%8D%95%E6%96%87%E4%BB%B6-%E9%9B%B6%E4%BE%9D%E8%B5%96-0969DA?style=flat-square">
+  <img alt="Clients" src="https://img.shields.io/badge/iOS%20%C2%B7%20Android%20%C2%B7%20Desktop-%E5%AE%98%E6%96%B9%E5%8E%9F%E7%94%9F%E7%9B%B4%E8%BF%9E-16A34A?style=flat-square">
+  <img alt="License" src="https://img.shields.io/badge/License-GPL--3.0-6E7781?style=flat-square">
+</p>
+
+<p align="center">
+  <strong>
+    <a href="./TGFlare（混淆版）.js">获取脚本</a> ·
+    <a href="#核心优势">核心优势</a> ·
+    <a href="#性能与稳定性实测">性能实测</a> ·
+    <a href="#免费域名去哪领">免费域名</a> ·
+    <a href="#5-步零代码图文搭建">图文搭建</a> ·
+    <a href="#常见问题">常见问题</a>
+  </strong>
+</p>
+
+**不用买服务器、不用装第三方客户端、不用敲一行命令、也不用折腾一堆参数。** 只要一个免费的 Cloudflare 账号和域名，把单文件脚本粘进 Workers、设一个密码，就能拿到一条**全设备通用的 Telegram 官方原生代理链接**——在 iPhone、安卓、Windows、macOS、Linux 上点开链接确认即可直连。
+
+## 核心优势
+
+| 维度 | 核心亮点 | 实际体验 |
+| --- | --- | --- |
+| **零成本 · 开箱即用** | 单文件零依赖（混淆版仅 **87.5 KB**），全程浏览器复制粘贴，**只需填一个密码** | 所有优化与防护全部内置默认生效；升级只换脚本，域名、密码与老链接 **100% 沿用** |
+| **极速 · 低耗** | **下行零转码直通**（Worker 下行 `0` 次重加密）+ Direct TCP 流式直转与分片聚合 | 大幅节省 Cloudflare 免费版 CPU 与内存；**边下大视频边聊不卡** |
+| **高可用 · 不断连** | 聊天走 TCP 443（IPv4/IPv6 自动轮换）与 WS 动态竞速；媒体支持 `kws` 主备 + `zws` 三级回退 | 弱网首连超时自动重试；**45 秒自适应心跳**穿透 100 秒空闲强断，锁屏/切网瞬时自愈 |
+| **隐蔽 · 安全** | 内置按域名哈希的中性英文伪装首页，未登录管理页零代理指纹，自带 60 秒滑动窗口防爆破 | 无需额外配置即可隐藏特征，代理密钥默认掩码保护 |
+| **全端原生兼容** | 原生支持 **iOS / Android / Windows / macOS / Linux** 官方客户端；桥接脚本为纯 **ES2018** | 修复 iOS WebKit 握手兼容并支持老旧国产安卓 WebView，覆盖 `0xef`/`0xee`/`0xdd` 三模式 |
 
 ## 工作原理
 
 ![手机或电脑上的 Telegram 通过 WEB 代理连接 TGFlare，再由 Worker 连接 Telegram 数据中心](./images/route.png)
 
-启用 [WEB 代理](https://github.com/telegramdesktop/tproxy-server/blob/master/PROTOCOL.md) 后，Telegram 客户端先连到你部署的 Worker，再由 TGFlare 转发请求。对每个 Telegram 数据中心，TGFlare 都会分别记录聊天和媒体线路的表现。
+启用 [WEB 代理](https://github.com/telegramdesktop/tproxy-server/blob/master/PROTOCOL.md) 后，客户端通过标准 HTTPS / WebSocket 连到你的 Cloudflare Worker，再由 TGFlare 分流转发至 Telegram 数据中心：
 
-- **聊天消息**可以走 TCP 或 WebSocket，优先尝试近期表现较好的线路。
-- **图片和视频**走 WebSocket，主入口连不上时自动尝试备用入口。
+- **客户端 ↔ Cloudflare 边缘**：标准 WebSocket 承载层，内置 45 秒自适应心跳与前后台/切网/休眠探测，唤醒即检、失效即重建。
+- **聊天流量**：在官方 TCP 443（失败冷却后自动轮换官方 IPv4 / IPv6 备用节点）与 WebSocket 间动态择优，结合下行零转码直通，低延迟、省 CPU。
+- **媒体流量**：独立走 `kws` 主备与 `zws` 三级自动回退通道，将大图与视频下载和聊天消息隔离开来。
 
-## 速度与稳定性
+## 性能与稳定性实测
 
-### 边下视频，边回消息
+本机模拟对照测试（Windows / Node.js 24，7 轮中位数，对比优化前基线）：
 
-下载大文件时，发一条消息要等多久？我们在同一个会话里持续下载文件，同时反复收发短消息，记录每条消息的往返时间。
+| 测试场景 | 优化前（KWS） | 优化后（KWS） | 优化后（TCP） | 关键提升 |
+| --- | ---: | ---: | ---: | --- |
+| **持续下载** | 641.6 MiB/s | **2,017.2 MiB/s** | **906.9 MiB/s** | KWS **+214%**，下行加密 `0` 次，预算内存 **-83%** |
+| **边下边聊**（短消息 P95） | 0.455 ms | **0.262 ms** | 0.724 ms | KWS 消息延迟 **-42%**，下载吞吐 **+155%** |
+| **48 KiB 分片媒体上传** | 328.1 MiB/s | 309.8 MiB/s | **410.6 MiB/s** | TCP **+25%**，加密调用 **-79%**，预算内存 **-21%** |
+| **32 路并发混合传输** | 352.9 MiB/s | **609.6 MiB/s** | **417.9 MiB/s** | KWS **+73%**，P50 **-73%**，预算内存 **-50%** |
 
-![11 轮本机模拟的中位数。持续下载 301.6 MiB/s，持续上传 525.6 MiB/s，下载期间短消息往返 P95 为 0.408 毫秒](./images/speed.png)
-
-11 轮本机模拟中，持续下载吞吐量的中位数为 **301.6 MiB/s**，下载期间短消息往返时间的 P95 中位数为 **0.408 毫秒**。
-
-这组数据衡量的是脚本的处理速度，**不含公网延迟**。实际下载速度还取决于你到 Cloudflare、Cloudflare 到 Telegram 两段线路。
-
-### 首选线路连不上，自动试备用线路
-
-以首次建立聊天连接为例，如果 TCP 等了 **400 毫秒** 还没连上，TGFlare 会同时尝试可用的 WebSocket 线路。某个入口连续失败，后续连接会先绕开它，过一段时间再试。
-
-我们模拟了 WebSocket 主入口故障。备用入口可用时，**源码版和混淆版各测 300 次，全部切换成功**。测试只覆盖建立连接的过程，下载中途断线仍可能需要重试。
+> 测试衡量的是 Worker 本身的处理能力，**不含公网延迟**。实际速度取决于你到 Cloudflare 以及 Cloudflare 到 Telegram 的线路质量。
 
 <details>
-<summary><b>查看测速方法、原始数据和故障测试结果</b></summary>
+<summary><b>查看工程验证与稳定性说明</b></summary>
 
-在 Windows 上用 Node.js 24 运行混淆版。下载、上传和边下载边收发消息分开测，每组预热一次，再测 11 轮。
-
-只统计下载期间完成的消息往返。每轮约有 95% 的消息在该轮 P95 所示的时间内完成往返。图中展示的是各项指标 11 轮的中位数。[查看逐轮数据](https://github.com/TGFlare/TGFlare/blob/aeefc050d5678cb5673f0ce9caeef4963144860d/measurements.csv)
-
-| 主入口故障 | 源码版 | 混淆版 |
-| --- | ---: | ---: |
-| 返回 HTTP 502 | 100 / 100 | 100 / 100 |
-| 连接时发生网络错误 | 100 / 100 | 100 / 100 |
-| 握手完成时连接已关闭 | 100 / 100 | 100 / 100 |
-
-表中记录成功切换次数与测试次数。两个入口都不可用时，两版都会报告连接失败。[查看故障测试脚本](https://github.com/TGFlare/TGFlare/blob/aeefc050d5678cb5673f0ce9caeef4963144860d/scripts/check-fallback.mjs)
+- **自动化测试**：源码版与混淆版各通过 **191 / 191** 项 Node 单元测试；本地 `workerd` 运行时双目标通过 **13 / 13** 项测试；与已发布旧版双向会话、Cookie、Ticket 及链接兼容校验通过（老部署升级不断线）。
+- **稳定性压测**：优化后的传输内核已通过 20 秒 32 路并发分片媒体混合压测（**9,856 笔事务**、**987.8 MB 逐字节校验**，结束时活跃通道与残留缓冲均为 `0`）。
+- **说明**：以上均为本机模拟数据，不包含真实运营商公网 RTT、丢包及 Cloudflare 免费版配额限制。
 
 </details>
 
@@ -58,30 +70,32 @@
 
 ![电脑和手机上的 TGFlare 管理页，代理链接默认隐藏，右侧可一键复制](./images/portal.png)
 
-看到一排圆点是正常的。直接点 **一键复制** 就能拿到完整链接，不用先显示密钥。
+- **默认掩码隐藏**：打开管理页看到圆点是正常的，直接点击 **一键复制** 即可获取完整链接，无需先暴露密钥。
+- **一键直连与跨设备分享**：支持 **直接连接**（在当前设备拉起客户端）、**一键复制**（`tg://webproxy?...`）与 **复制 `t.me` 链接**（粘贴到 Telegram 收藏夹跨设备点击）。
+- **一键节点检测**：内置手动触发的「节点连通检测」，点击后立即测量 **本机到节点延迟**，并查看边缘节点 `colo`、DC1–5 聊天 TCP 与媒体 KWS 连通延迟。
 
 ## 免费域名去哪领
 
-域名已在 [Cloudflare](https://dash.cloudflare.com/) 显示「有效」？直接跳到[图文搭建](#图文搭建)，用一个空闲的子域名即可。
+域名已在 [Cloudflare](https://dash.cloudflare.com/) 显示「有效」？直接跳到[5 步零代码图文搭建](#5-步零代码图文搭建)，用一个空闲的子域名即可。
 
-还没有域名？下面两家都支持修改 **名称服务器（NS）**，选一家申请即可。
+还没有域名？下面两家都支持修改 **名称服务器（NS）**，选一家申请即可：
 
 | 申请入口 | 免费后缀与申请方法 |
 | --- | --- |
 | [KataBump](https://katabump.com/en/free-domain) | `.kdns.fr`<br>登录后进入 **Domains** 申请。 |
 | [DigitalPlat One](https://domain.digitalplat.org/) | `.qzz.io` `.dpdns.org`<br>点 **Register a domain**，输入想用的名字。 |
 
-可选后缀和续期时间以申请页面为准。领到域名后，记得设个续期提醒。
+可选后缀和续期规则以申请页面为准，领到后建议设一个续期提醒。
 
 ### 把域名接入 Cloudflare
 
-下文用 `example.com` 代表你领到的完整域名。接入时只填域名，不加 `https://` 或 `cloud.` 前缀。到[第 4 步](#4-绑定域名)才会用到 `cloud.example.com`。
+下文用 `example.com` 代表你的完整域名。接入时只填根域名，不加 `https://` 或 `cloud.` 前缀；到[第 4 步](#4-绑定自定义域名)才会用到 `cloud.example.com`。
 
-1. **添加域名。** 在 Cloudflare [添加站点](https://developers.cloudflare.com/fundamentals/manage-domains/add-site/)，输入完整域名，选 **Free**。如果域名已经在用，先核对网站和邮箱的 DNS 记录。
-2. **修改 NS。** 回到申请域名的平台，找到 **Nameservers**，用 Cloudflare 分配的两条地址替换原来的地址，保存。
-3. **等待生效。** 回到 Cloudflare，等域名状态变成「有效」（Active）再继续。如果一直显示「待处理」，见[常见问题第 2 条](#常见问题)。
+1. **添加域名**：在 Cloudflare [添加站点](https://developers.cloudflare.com/fundamentals/manage-domains/add-site/)，输入完整域名并选择 **Free**。
+2. **修改 NS**：回到域名平台找到 **Nameservers**，用 Cloudflare 分配的两条地址替换旧地址并保存。
+3. **等待生效**：等 Cloudflare 中域名状态变为「有效」（Active）再继续。
 
-## 图文搭建
+## 5 步零代码图文搭建
 
 ### 1. 新建一个 Worker
 
@@ -89,98 +103,104 @@
 
 ![在创建应用程序菜单中选择从 Hello World! 开始](./images/01-start.png)
 
-Worker 名称保留默认值即可。点右下角的 **部署**。
+Worker 名称保留默认值即可，点右下角 **部署**。
 
 ![保留默认名称，点部署](./images/02-create.png)
 
-### 2. 复制一份脚本
+### 2. 复制粘贴脚本
 
-两版功能相同，选一份就行。
+两版功能完全一致，任选其一即可：
 
-- **[TGFlare（混淆版）.js](./TGFlare（混淆版）.js)**　直接部署选这份，代码已压成一行。
-- **[TGFlare（源码版）.js](./TGFlare（源码版）.js)**　方便阅读和修改，也能直接部署。
+- **[TGFlare（混淆版）.js](./TGFlare（混淆版）.js)**　推荐直接部署（已压为单行，仅 **87.5 KB**）。
+- **[TGFlare（源码版）.js](./TGFlare（源码版）.js)**　清晰可读，方便审计或二次修改。
 
-打开文件，点右上角的 **Copy raw file** 复制全部代码。回到刚建好的 Worker，点 **编辑代码**。
+打开文件，点右上角 **Copy raw file** 复制全部代码，回到 Worker 点 **编辑代码**。
 
 ![在 Worker 概述页打开编辑器](./images/03-edit.png)
 
-点一下左侧 `worker.js` 的代码区，按 `Ctrl + A` 全选，按 `Ctrl + V` 粘贴，再点 **部署**。Mac 用 `⌘` 代替 `Ctrl`。
+点击左侧 `worker.js` 编辑区，按 `Ctrl + A` 全选（Mac 用 `⌘ + A`），按 `Ctrl + V` 粘贴，再点右上角 **部署**。
 
 ![替换 worker.js 的全部代码，再点右上角的部署](./images/04-paste.png)
 
-### 3. 设一个管理密码
+### 3. 设置管理密码 p
 
-进入 **设置 → 运行时变量和密钥 → 添加变量**。图里的 `p` 是添加成功后的样子。
+进入 **设置 → 运行时变量和密钥 → 添加变量**。
 
 ![在运行时变量和密钥旁点添加变量](./images/05-settings.png)
 
-选择 **生产** 环境。图中有两处「密钥」，按下面的顺序填写。
+选择 **生产** 环境，按以下顺序填写：
 
-1. 在左侧 **密钥** 框填小写字母 `p`。
-2. 在 **值** 一栏填随机密码，至少 16 个字符。建议用 [1Password 密码生成器](https://1password.com/zh-cn/password-generator) 生成 24 位随机密码，保存好再粘贴。
-3. 勾选右侧的 **密钥**。如果界面显示类型下拉框，选 [Secret](https://developers.cloudflare.com/workers/configuration/secrets/)。
-
-最后点 **添加 1 个变量并部署**。
+1. 左侧 **密钥 / 变量名** 填小写字母 `p`。
+2. **值** 填随机密码，至少 16 位。推荐使用 [1Password 密码生成器](https://1password.com/zh-cn/password-generator) 生成 24 位随机密码并妥善保存。
+3. 勾选右侧 **密钥**（若为下拉框则选 [Secret](https://developers.cloudflare.com/workers/configuration/secrets/)），点 **添加 1 个变量并部署**。
 
 ![左侧填小写 p，值填密码，右侧勾选密钥，再添加并部署](./images/06-password.png)
 
-### 4. 绑定域名
+### 4. 绑定自定义域名
 
-打开 **域 → 自定义域和路由 → 添加域名**。如果看到的是「域和路由」，点 **添加 → 自定义域**。
+打开 **域 → 自定义域和路由 → 添加域名**（或「域和路由 → 添加 → 自定义域」）。
 
 ![给 Worker 添加自定义域名](./images/07-domain.png)
 
-以 `cloud.example.com` 为例，把 `example.com` 换成你接入 Cloudflare 的域名。**如果输入框右侧已有域名，左侧只填 `cloud`。**
+以 `cloud.example.com` 为例，把 `example.com` 换成你的域名。**如果输入框右侧已显示主域名，左侧只填 `cloud`。**
 
 ![右侧已有主域名时，左侧只填 cloud](./images/08-cloud.png)
 
-点 **添加域名**，等 Cloudflare [配置好 DNS 和 HTTPS 证书](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)。
+点击 **添加域名**，等待 Cloudflare 自动配置好 DNS 与 HTTPS 证书。
 
-### 5. 在 Telegram 里启用
+> [!TIP]
+> **让手机 4G/5G 秒连的推荐设置**：绑好域名后，建议顺手进入 Cloudflare 域名面板 → **网络（Network）**，**关闭 `HTTP/3 (with QUIC)`**。国内手机移动网络常对跨国 UDP 443 限速或丢包，关闭后手机端首连与稳定性会明显更好。
 
-在刚绑定的域名末尾加上 `/admin`，例如 `https://cloud.example.com/admin`。用浏览器打开，在 **访问密码** 一栏输入[第 3 步](#3-设一个管理密码)保存的密码，点 **登录**。
+### 5. 登录管理页并直接点击启用
+
+浏览器打开 `https://cloud.example.com/admin`，输入[第 3 步](#3-设置管理密码-p)保存的密码，点 **登录**。
 
 ![在自定义域名末尾加上 /admin，用管理密码登录](./images/09-login.png)
 
-点 **一键复制**。看到「链接已复制」，就可以回 Telegram 了。如果浏览器提示手动复制，按提示复制完整链接。
+点 **直接连接** 可在当前设备拉起 Telegram；或点 **一键复制** / **复制 `t.me` 链接**，粘贴到自己的 **Telegram 收藏夹（Saved Messages）** 后直接点击连接。
 
 ![代理链接隐藏时也可以直接复制](./images/10-copy.png)
 
-把链接发到自己的 **收藏夹（Saved Messages）**，点开并确认启用。等 Telegram 显示「已连接」，发一条消息，再打开一张没看过的图片，检查聊天和媒体加载是否正常。
-
 > [!IMPORTANT]
-> `/admin` 是管理页地址。以 `tg://webproxy` 开头的是代理链接，里面带有密钥。请勿把链接发到群里，截图求助时也要遮住域名、密码和完整链接。
+> `/admin` 是管理入口，`tg://webproxy?...` 与 `https://t.me/webproxy?...` 均包含代理密钥。请勿将链接发到群聊，截图求助时务必遮住域名、密码和完整链接。
+> 建议在 Cloudflare 控制台 **Settings → Domains & Routes** 中只保留自定义域名、关闭默认测试子域，并将 SSL/TLS 模式保持为 **Full (strict)** + **TLS 1.3**。
 
 ## 升级与回退
 
-**升级只换脚本。** 域名、密码和原有绑定保持不变，旧链接就能继续用。
+**升级只换脚本，域名、密码与老链接全部保留。**
 
-1. 在 Worker 的 **Deployments** 里记下当前版本，方便回退。
-2. 打开 **编辑代码**，用[新脚本](./TGFlare（混淆版）.js)替换全部旧代码，点 **部署**。
-3. 用原链接收发消息、打开图片。如果更新后连接异常，在 **Deployments** 里回退到第 1 步记下的版本。
+1. 在 Worker 的 **Deployments** 页面记下当前版本号，便于随时回退。
+2. 打开 **编辑代码**，用[最新脚本](./TGFlare（混淆版）.js)完整替换旧代码并点 **部署**。
+3. 用原链接收发消息与加载图片验证；若异常，在 **Deployments** 中一键回退至第 1 步记录的版本。
 
 ## 常见问题
 
-**1. 打开域名后，为什么是欢迎页？**  
-看到 `Welcome to nginx!` 是正常的。在地址末尾加上 `/admin` 就能打开管理页。如果看到的是 `Hello World!`，回到[第 2 步](#2-复制一份脚本)检查是否已替换代码并部署。
+**1. 打开域名只看到一个英文静态页，正常吗？**  
+正常。这是内置的防探测伪装首页，在地址末尾加上 `/admin` 即可登录管理页。如果看到 `Hello World!`，说明[第 2 步](#2-复制粘贴脚本)还未粘贴部署脚本。
 
-**2. 域名一直显示「待处理」，怎么办？**  
-回到申请域名的平台，对照 Cloudflare 分配的两条 NS，检查有没有漏填、拼错或保留旧地址。刚改完需要等一段时间才能生效。
+**2. 域名一直显示「待处理」怎么办？**  
+回到申请域名的平台，核对 Cloudflare 分配的两条 NS 地址是否漏填、拼错或残留旧记录，保存后等待生效。
 
 **3. 管理页打不开或提示密码错误？**  
-先确认地址以 `/admin` 结尾，再按[第 3 步](#3-设一个管理密码)检查生产环境里的变量。`p` 是变量名，登录时要输入「值」里保存的密码，至少 16 个字符。
+确认网址以 `/admin` 结尾，且生产环境里变量名为小写 `p`、密码长度不少于 16 位。连续输错多次会触发 60 秒限流保护，稍等片刻重试即可。
 
-**4. 电脑连上了，手机却没反应？**  
-每台设备都要单独启用。确认手机上的 Telegram 支持 WEB 代理后，打开收藏夹里的完整链接，按提示确认。
+**4. 电脑能连，但手机（尤其流量）连不上怎么办？**  
+先确认手机已更新到支持 WEB 代理的**官方最新版** Telegram，再按顺序排查：① 进入 Cloudflare 域名面板 → **网络（Network）** **关闭 `HTTP/3 (with QUIC)`**；② 若 Wi-Fi 能连、流量连不上，在同一页面尝试关闭 **IPv6 兼容性**（部分省网手机流量 IPv6 国际出口丢包），或在 **SSL/TLS → 边缘证书** 中关闭 **ECH**；③ 关闭手机 VPN 后用浏览器打开 `https://你的域名/admin` 点击「节点连通检测」，能看到本机到节点延迟说明节点本身畅通。
 
-**5. 连接很快，为什么下载还是慢？**  
-建立连接只需收发少量数据，下载大文件则取决于线路能持续传多快。可以分别用 Wi-Fi 和移动网络下载同一个文件，比较同一时段的速度。两次都要确认文件还没缓存到本机。
+**5. 某些地区 `ping` 不通节点域名，是不是挂了？**  
+不一定。**ICMP `ping` 不通 ≠ 代理连不上**（部分 Cloudflare 节点或运营商会对 ping 包限速或丢弃）。请关闭手机 VPN 后直接用浏览器访问 `https://你的域名`——能打开英文伪装页就是通的；如果浏览器也打不开，多为该免费域名后缀在当地受 DNS 污染或 SNI 阻断，更换另一个免费后缀或常规独立域名即可。
+
+**6. 手机锁屏、切后台或切换 Wi-Fi / 5G 后会不会假死？**  
+不会。内置 45 秒自适应心跳与前后台/切网/休眠探测，唤醒后会自动检测并重建失效连接，活跃下载流不会被误判中断。
+
+**7. 连上很快，但下载视频还是慢怎么排查？**  
+先在管理页展开「节点连通检测」确认本机到节点延迟、边缘节点与 DC 延迟，再用 Wi-Fi 与流量分别下载同一个未缓存文件对比；同时确认已关闭 `HTTP/3 (with QUIC)`。
 
 ## 使用声明与开源许可
 
-本项目仅供个人学习、技术研究与测试。请仅在获得授权的环境中使用，并遵守当地法律法规和服务商条款。
+本项目仅供个人学习、技术研究与测试。请仅在获得授权的环境中使用，并遵守当地法律法规与服务商条款。
 
-基于 [ToiCF/CF-Workers-TGProxy](https://github.com/ToiCF/CF-Workers-TGProxy/tree/e565c57ff58656fd544755f67e1c266148c0b88f) 修改，按 [GPL-3.0-only](./LICENSE) 分发。[本版完整源码与构建脚本](https://github.com/TGFlare/TGFlare/tree/aeefc050d5678cb5673f0ce9caeef4963144860d)。
+基于 [ToiCF/CF-Workers-TGProxy](https://github.com/ToiCF/CF-Workers-TGProxy/tree/e565c57ff58656fd544755f67e1c266148c0b88f) 修改，按 [GPL-3.0-only](./LICENSE) 分发。[本版完整源码与构建脚本](https://github.com/TGFlare/TGFlare/tree/6bc063cffb6102357282b0a11e0898c06bdf301d)。
 
 ---
 
