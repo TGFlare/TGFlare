@@ -559,34 +559,6 @@ function portalPassword(env) {
   return bytes.length <= 256 ? bytes : null;
 }
 
-async function probeDC(dc, dialCheck, closePeer = safeClose) {
-  const started = Date.now();
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2000);
-  try {
-    const peer = await dialCheck(dc, controller.signal);
-    closePeer(peer);
-    return { dc, ok: true, ms: Math.max(0, Date.now() - started) };
-  } catch {
-    return { dc, ok: false, ms: null };
-  } finally {
-    clearTimeout(timer);
-    controller.abort();
-  }
-}
-
-async function runPortalCheck(request) {
-  const engine = createTCPEngine(connect, 2000);
-  const dcs = await Promise.all([1, 2, 3, 4, 5].map(dc => probeDC(dc, (id, signal) => engine({ dc: id, media: false }, signal))));
-  const media = await Promise.all([2, 5].map(dc =>
-    probeDC(dc, (id, signal) => connectKWS({ dc: id, media: true }, signal, fetch, 2000, 900, undefined, undefined, 2000), releaseSocket)));
-  return new Response(JSON.stringify({
-    colo: typeof request.cf?.colo === 'string' ? request.cf.colo : 'local',
-    dcs,
-    media,
-  }), { status: 200, headers: { ...noStore, 'Content-Type': 'application/json; charset=utf-8' } });
-}
-
 function allowLogin(request, host) {
   const time = Date.now();
   const cutoff = time - LOGIN_WINDOW_MS;
@@ -652,21 +624,18 @@ async function routePortal(request, env, url, host, password) {
     token.set(await portalSessionMAC(cfg, host, password, token.subarray(0, 16)), 16);
     return portalRedirect(adminPath, b64(token), PORTAL_LIFETIME);
   }
-  const check = search === '?check=1' && method === 'POST';
   const probe = search === '?probe=1' && method === 'HEAD';
-  if (check && headers.get('Origin') !== url.origin) return unavailable();
-  if (!check && (!read || (search && search !== '?diagnostics=1' && !probe))) return unavailable();
+  if (!read || (search && search !== '?diagnostics=1' && !probe)) return unavailable();
   const cookies = (headers.get('Cookie') ?? '').split(';').map(value => value.trim())
     .filter(value => value.startsWith(portalCookie + '='));
   const token = cookies.length === 1 && decodeToken(cookies[0].slice(portalCookie.length + 1));
   const expiry = token ? view(token).getUint32(0) : 0;
   const clock = now();
-  if (expiry <= clock || expiry > clock + PORTAL_LIFETIME + 5) return probe || check ? unavailable() : loginResponse(method);
+  if (expiry <= clock || expiry > clock + PORTAL_LIFETIME + 5) return probe ? unavailable() : loginResponse(method);
   const cfg = await configuration(env, host, false, password);
   if (!cfg || !equalBytes(token.subarray(16), await portalSessionMAC(cfg, host, password, token.subarray(0, 16))) || expiry <= now()) {
-    return probe || check ? unavailable() : loginResponse(method);
+    return probe ? unavailable() : loginResponse(method);
   }
-  if (check) return runPortalCheck(request);
   if (probe) return new Response(null, { status: 204, headers: noStore });
   if (search) {
     return new Response(null, {
@@ -3115,31 +3084,68 @@ const logoutPath = adminPath + '/logout';
 const portalStyles = `
 :root {
   color-scheme: dark;
-  --ink: #eef0f3;
-  --muted: #b3bac2;
-  --field: #061020;
-  --line: #495f7c;
-  --accent: #91daff;
-  --accent-ink: #122739;
-  --danger: #ffb1a9;
-  --mono: "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+  --ink: #f5f7fb;
+  --ink-secondary: rgba(235, 241, 250, 0.62);
+  --ink-tertiary: rgba(226, 235, 248, 0.44);
+  --sheet-top: rgba(23, 36, 58, 0.86);
+  --sheet-bottom: rgba(14, 24, 42, 0.94);
+  --sheet-edge: rgba(255, 255, 255, 0.085);
+  --hairline: rgba(255, 255, 255, 0.068);
+  --well: rgba(6, 13, 25, 0.72);
+  --well-edge: rgba(255, 255, 255, 0.095);
+  --btn-bg: #0a84ff;
+  --btn-hover: #2492ff;
+  --btn-active: #0071e3;
+  --btn-copied: #2ca857;
+  --btn-copied-hover: #33b660;
+  --focus: rgba(10, 132, 255, 0.34);
+  --danger-ink: #ff8a80;
+  --danger-bg: rgba(255, 69, 58, 0.11);
+  --danger-edge: rgba(255, 105, 97, 0.28);
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
   background: #0b1629;
   color: var(--ink);
-  font: 16px/1.55 system-ui, "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
-* { box-sizing: border-box; }
+*, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body {
   min-height: 100vh;
+  min-height: 100svh;
   margin: 0;
-  padding: clamp(46px, 15vh, 144px) max(21px, 7vw) 48px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: clamp(20px, 5vw, 48px);
+  padding-bottom: clamp(28px, 9vh, 80px);
+  background:
+    radial-gradient(90% 55% at 50% -10%, rgba(173, 206, 245, 0.085) 0%, rgba(11, 22, 41, 0) 70%),
+    linear-gradient(180deg, #0c182c 0%, #091222 100%);
 }
 main {
-  --title-width: 27%;
-  --column-gap: clamp(26px, 4vw, 57px);
-  --content-offset: calc(var(--title-width) + var(--column-gap));
-  width: min(100%, 69rem);
-  margin-inline: auto;
+  width: 100%;
+  max-width: 468px;
+  min-width: 0;
+  padding: 22px 26px 26px;
+  border: 1px solid var(--sheet-edge);
+  border-radius: 22px;
+  background: linear-gradient(180deg, var(--sheet-top) 0%, var(--sheet-bottom) 100%);
+  -webkit-backdrop-filter: blur(24px) saturate(135%);
+  backdrop-filter: blur(24px) saturate(135%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.085),
+    0 2px 6px rgba(2, 8, 20, 0.34),
+    0 24px 64px rgba(2, 8, 20, 0.56);
+  animation: sheet-enter 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+main.sign-in { max-width: 396px; }
+@keyframes sheet-enter {
+  from { opacity: 0; transform: translateY(6px) scale(0.992); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
 }
 h1, p, form { margin: 0; }
 .panel-header {
@@ -3147,203 +3153,303 @@ h1, p, form { margin: 0; }
   justify-content: space-between;
   align-items: center;
   gap: 12px;
-  min-height: 55px;
-  border-bottom: 1px solid #666c73;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--hairline);
 }
 .brand {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 9px;
-  color: #e3e6ea;
-  font-size: .9375rem;
+  color: rgba(245, 247, 251, 0.92);
+  font-size: 14px;
   font-weight: 600;
+  letter-spacing: -0.01em;
 }
-.brand-mark { width: 28px; height: 28px; flex: none; }
+.brand-mark { width: 22px; height: 22px; flex: none; }
+.brand-lock {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  color: rgba(235, 241, 250, 0.72);
+}
+.sheet-body {
+  padding-top: 26px;
+}
 h1 {
-  font-size: clamp(2rem, 4.3vw, 2.65rem);
+  font-size: 23px;
   font-weight: 600;
-  line-height: 1.15;
-  letter-spacing: .045em;
-}
-.portal-content {
-  display: grid;
-  grid-template-columns: minmax(0, var(--title-width)) minmax(0, 1fr);
-  align-items: start;
-  gap: var(--column-gap);
-  padding-block: clamp(34px, 7vh, 64px) clamp(29px, 6vh, 52px);
-}
-.portal-identity { min-width: 0; }
-.portal-actions {
-  min-width: 0;
-  padding-top: 2px;
+  line-height: 1.24;
+  letter-spacing: -0.02em;
+  color: var(--ink);
 }
 .host {
-  margin-top: 13px;
-  color: var(--muted);
-  font: .9375rem/1.58 var(--mono);
+  margin-top: 5px;
+  color: var(--ink-secondary);
+  font: 13.5px/1.45 var(--mono);
+  letter-spacing: -0.005em;
   overflow-wrap: anywhere;
 }
-button, input, .home-link { min-height: 44px; color: inherit; font: inherit; }
-button, summary { cursor: pointer; }
-button { border: 0; background: transparent; padding: 0; }
-button:disabled { opacity: .56; cursor: default; }
-.quiet {
-  padding-inline: 9px;
-  border-radius: 2px;
-  color: var(--muted);
-  font-size: .875rem;
-  white-space: nowrap;
+.subtitle {
+  margin-top: 5px;
+  color: var(--ink-secondary);
+  font-size: 13.5px;
+  line-height: 1.48;
 }
-.quiet:hover:not(:disabled) { background: #ffffff09; color: var(--ink); }
-.panel-header .quiet { margin-inline-end: -9px; }
-.link-controls {
+.vault {
+  margin-top: 24px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 8.5rem;
-  align-items: start;
-  gap: 8px;
+  gap: 12px;
 }
-.link-field, input {
-  min-width: 0;
-  border: 1px solid var(--line);
-  border-radius: 3px;
-  background: var(--field);
-  box-shadow: inset 0 1px #000;
+button, input, .home-link { color: inherit; font: inherit; }
+button {
+  cursor: pointer;
+  border: 0;
+  background: transparent;
+  padding: 0;
 }
+button:disabled { opacity: 0.45; cursor: default; }
+.quiet {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 0 11px;
+  border-radius: 999px;
+  color: var(--ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.quiet:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--ink);
+}
+.quiet:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+}
+.panel-header .quiet { margin-inline-end: -6px; }
 .link-field {
   display: flex;
   justify-content: space-between;
-  align-items: flex-start;
-  min-height: 56px;
-  gap: 4px;
-  padding-inline-start: 15px;
+  align-items: center;
+  gap: 10px;
+  min-height: 52px;
+  padding: 8px 8px 8px 15px;
+  border: 1px solid var(--well-edge);
+  border-radius: 13px;
+  background: var(--well);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28);
+  transition: border-color 150ms ease, box-shadow 150ms ease;
 }
-.link-field:focus-within { border-color: #8aa6ba; }
+.link-field:focus-within {
+  border-color: rgba(10, 132, 255, 0.65);
+  box-shadow: 0 0 0 3.5px var(--focus), inset 0 1px 2px rgba(0, 0, 0, 0.28);
+}
 .link-field .quiet {
   flex: none;
-  margin: 5px 0;
-  padding-inline: 12px;
-  border-inline-start: 1px solid #394047;
-  border-radius: 0;
-  color: #c8cfd7;
+  min-height: 36px;
+  padding: 0 13px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.055);
+  color: rgba(235, 241, 250, 0.86);
+  font-size: 12.5px;
+}
+.link-field .quiet:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.11);
+  color: #fff;
 }
 .link-value {
   min-width: 0;
-  padding-block: 16px;
-  color: #e3e7ec;
-  font: .875rem/1.55 var(--mono);
+  color: #e9eff8;
+  font: 13px/1.52 var(--mono);
   overflow-wrap: anywhere;
+  word-break: break-all;
+  user-select: all;
+  -webkit-user-select: all;
 }
-.link-value[aria-label] { color: #a2abb7; letter-spacing: .19em; }
+.link-value[aria-label] {
+  color: rgba(218, 228, 244, 0.56);
+  font-size: 14px;
+  letter-spacing: 0.18em;
+  user-select: none;
+  -webkit-user-select: none;
+}
 .primary {
-  display: flex;
+  --current-btn: var(--btn-bg);
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 9px;
-  min-height: 56px;
-  border: 1px solid #9fcce4;
-  border-radius: 3px;
-  background: var(--accent);
-  color: var(--accent-ink);
-  box-shadow: inset 0 -2px #254d6533;
-  font-size: .9375rem;
-  font-weight: 670;
+  gap: 8px;
+  width: 100%;
+  min-height: 48px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 13px;
+  background: var(--current-btn);
+  color: #fff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    0 1px 2px rgba(2, 8, 20, 0.28);
+  font-size: 15px;
+  font-weight: 590;
+  letter-spacing: -0.01em;
   white-space: nowrap;
-  transition: background-color 140ms ease, box-shadow 140ms ease;
+  transition: background-color 140ms ease, transform 90ms ease, box-shadow 140ms ease;
 }
-.primary:hover:not(:disabled) { background: #c3e8fd; }
-.primary:active:not(:disabled) { background: #8fc5e7; box-shadow: inset 0 2px 4px #2f57744a; }
-.primary[data-copied] { background: #c3e8fd; }
+.primary:hover:not(:disabled) { --current-btn: var(--btn-hover); }
+.primary:active:not(:disabled) {
+  --current-btn: var(--btn-active);
+  transform: scale(0.988);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.18);
+}
+.primary[data-copied] { --current-btn: var(--btn-copied); }
+.primary[data-copied]:hover:not(:disabled) { --current-btn: var(--btn-copied-hover); }
 #copy::before {
   content: "";
   flex: 0 0 auto;
-  width: 8px;
-  height: 10px;
-  border: 1px solid currentColor;
-  border-radius: 2px;
-  box-shadow: -3px 3px 0 -1px var(--accent), -3px 3px currentColor;
+  width: 9px;
+  height: 11px;
   margin-left: 3px;
+  border: 1.5px solid currentColor;
+  border-radius: 2.2px;
+  box-shadow: -3px 3px 0 -1px var(--current-btn), -3px 3px 0 0 currentColor;
+  transform: translateY(-0.5px);
+  transition: box-shadow 140ms ease;
 }
 #copy[data-copied]::before {
-  width: 9px;
-  height: 5px;
-  margin: -2px 0 2px;
+  width: 11px;
+  height: 6px;
+  margin: 0;
   border: solid currentColor;
   border-width: 0 0 2px 2px;
   border-radius: 0;
   box-shadow: none;
-  transform: rotate(-45deg);
+  transform: translateY(-2px) rotate(-45deg);
 }
-.feedback, [role=alert], noscript {
-  min-height: 1.45em;
-  margin-top: 12px;
-  color: var(--muted);
-  font-size: .875rem;
+.status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-top: 15px;
+}
+.feedback, noscript p {
+  color: var(--ink-tertiary);
+  font-size: 13px;
+  line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.feedback[data-result] { color: #c1d8e8; }
-[role=alert] { margin-top: 0; color: var(--danger); }
-.portal-footer {
-  border-top: 1px solid var(--line);
-  padding-inline-start: var(--content-offset);
-  color: var(--muted);
-  font-size: .875rem;
-}
-summary {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
+.feedback[data-result] { color: rgba(168, 212, 255, 0.92); }
+.sign-in form {
+  margin-top: 22px;
+  display: grid;
   gap: 12px;
-  min-height: 53px;
-  padding-block: 10px;
-  list-style: none;
 }
-summary::-webkit-details-marker { display: none; }
-summary::after {
-  content: "";
-  width: 6px;
-  height: 6px;
-  border: solid currentColor;
-  border-width: 0 1px 1px 0;
-  transform: translateY(-2px) rotate(45deg);
+.sign-in label {
+  display: block;
+  margin-bottom: -4px;
+  color: rgba(235, 241, 250, 0.72);
+  font-size: 12.5px;
+  font-weight: 500;
 }
-details[open] summary::after { transform: translateY(2px) rotate(225deg); }
-.portal-footer p { max-width: 41ch; padding-bottom: 19px; }
-.sign-in form { display: grid; gap: 8px; min-width: 0; padding-top: 2px; }
-.sign-in form label { color: #d0d6de; font-size: .9375rem; }
-input { width: 100%; min-height: 56px; padding: 8px 15px; }
-input[aria-invalid=true] { border-color: var(--danger); }
+input {
+  width: 100%;
+  min-height: 48px;
+  padding: 0 15px;
+  border: 1px solid var(--well-edge);
+  border-radius: 13px;
+  background: var(--well);
+  color: var(--ink);
+  font-size: 15px;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28);
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+input::placeholder { color: rgba(218, 228, 244, 0.34); }
+input:focus {
+  outline: none;
+  border-color: rgba(10, 132, 255, 0.65);
+  box-shadow: 0 0 0 3.5px var(--focus), inset 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+input[aria-invalid=true] {
+  border-color: rgba(255, 105, 97, 0.62);
+}
+input[aria-invalid=true]:focus {
+  border-color: rgba(255, 105, 97, 0.8);
+  box-shadow: 0 0 0 3.5px rgba(255, 69, 58, 0.24), inset 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+.link-field input {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  min-height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.link-field input:focus,
+.link-field input[aria-invalid=true]:focus {
+  outline: none;
+  border-color: transparent;
+  box-shadow: none;
+}
+.link-field.is-invalid {
+  border-color: rgba(255, 105, 97, 0.62);
+}
+.link-field.is-invalid:focus-within {
+  border-color: rgba(255, 105, 97, 0.8);
+  box-shadow: 0 0 0 3.5px rgba(255, 69, 58, 0.24), inset 0 1px 2px rgba(0, 0, 0, 0.28);
+}
+[role=alert] {
+  padding: 9px 12px;
+  border: 1px solid var(--danger-edge);
+  border-radius: 10px;
+  background: var(--danger-bg);
+  color: var(--danger-ink);
+  font-size: 13px;
+  line-height: 1.45;
+}
 .home-link {
   display: inline-flex;
   align-items: center;
-  color: #c8cfd7;
-  font-size: .875rem;
-  text-underline-offset: 4px;
+  min-height: 28px;
+  color: var(--ink-secondary);
+  font-size: 13px;
+  text-decoration: none;
+  transition: color 140ms ease;
 }
-.portal-footer .home-link { min-height: 53px; }
-.extra-actions { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 8px; }
-.extra-actions .quiet { padding-inline: 4px; color: #b9c9d8; }
-.check-list { display: grid; gap: 6px; padding-bottom: 16px; font-size: .875rem; color: #c8cfd7; }
-.check-dcs { display: flex; flex-wrap: wrap; gap: 8px 16px; font-family: var(--mono); }
-.check-output { white-space: pre-line; }
-#relogin { margin-top: 2px; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-::selection { background: var(--accent); color: var(--accent-ink); }
-@media (max-width: 760px) {
-  body { padding-top: clamp(30px, 9vh, 64px); }
-  main { --content-offset: 0px; }
-  .portal-content { grid-template-columns: minmax(0, 1fr); gap: 24px; padding-bottom: 26px; }
-  .host { margin-top: 8px; }
+.home-link:hover { color: var(--ink); }
+#relogin {
+  color: #6cb4ff;
+  font-weight: 500;
 }
-@media (max-width: 560px) {
-  .link-controls { grid-template-columns: minmax(0, 1fr); gap: 8px; }
-  .link-field { padding-inline-start: 12px; }
-  .link-field .quiet { padding-inline: 10px; }
+#relogin:hover { color: #96cbff; }
+.sheet-footer {
+  margin-top: 22px;
+  padding-top: 14px;
+  border-top: 1px solid var(--hairline);
+}
+:focus-visible { outline: 2px solid #0a84ff; outline-offset: 2px; }
+input:focus-visible, .link-field:focus-within { outline: none; }
+::selection { background: rgba(10, 132, 255, 0.45); color: #fff; }
+@media (max-width: 520px) {
+  body { padding: 16px; }
+  main { padding: 20px 18px 22px; border-radius: 20px; }
+  .sheet-body { padding-top: 22px; }
+  .vault { margin-top: 20px; }
+  .link-field { padding: 6px 6px 6px 13px; }
+  .link-field .quiet { min-height: 38px; padding: 0 12px; }
+  .primary, input { min-height: 50px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .primary { transition: none; }
+  main { animation: none; }
+  .quiet, .link-field, .primary, #copy::before, input, .home-link { transition: none; }
 }
 @media (forced-colors: active) {
-  .link-field, input, .primary { border: 1px solid ButtonText; }
+  main, .link-field, input, .primary, .link-field .quiet, [role=alert] { border: 1px solid ButtonText; }
   .quiet, .primary { color: ButtonText; }
   :focus-visible { outline-color: Highlight; }
 }
@@ -3356,10 +3462,6 @@ function portalLinkActions() {
   const reveal = document.getElementById('reveal');
   const relogin = document.getElementById('relogin');
   const payload = document.getElementById('link-data');
-  const copyUniversal = document.getElementById('copy-universal');
-  const openApp = document.getElementById('open-app');
-  const selfCheck = document.getElementById('self-check');
-  const checkOut = document.getElementById('check-output');
   const mask = link.textContent;
   const copyLabel = copy.textContent;
   let credential = payload.content.textContent;
@@ -3370,10 +3472,6 @@ function portalLinkActions() {
   let hideTimer;
   let copyTimer;
   let reloading = false;
-
-  function toUniversal(url) {
-    return url.replace(/^tg:\/\/webproxy\?/, 'https://t.me/webproxy?');
-  }
 
   function resetCopy() {
     clearTimeout(copyTimer);
@@ -3404,8 +3502,6 @@ function portalLinkActions() {
     resetCopy();
     credential = '';
     copy.disabled = reveal.disabled = true;
-    if (copyUniversal) copyUniversal.disabled = true;
-    if (openApp) openApp.disabled = true;
     feedback.textContent = '';
   }
 
@@ -3466,66 +3562,8 @@ function portalLinkActions() {
     }
   });
 
-  if (copyUniversal) {
-    copyUniversal.addEventListener('click', async () => {
-      if (!canUse()) return;
-      try {
-        await navigator.clipboard.writeText(toUniversal(credential));
-        if (!canUse()) return;
-        feedback.textContent = '通用链接已复制';
-        feedback.dataset.result = '';
-      } catch (_e) {
-        feedback.textContent = '复制失败，请点击「查看链接」手动复制';
-      }
-    });
-  }
-  if (openApp) {
-    openApp.addEventListener('click', () => {
-      if (!canUse()) return;
-      location.href = credential;
-    });
-  }
-  if (selfCheck && checkOut) {
-    selfCheck.addEventListener('click', async () => {
-      if (!canUse()) return;
-      selfCheck.disabled = true;
-      checkOut.textContent = '检测中…';
-      try {
-        let edgeRtt = null;
-        try {
-          const t0 = performance.now();
-          const probeRes = await fetch(location.pathname + '?probe=1', { method: 'HEAD', credentials: 'same-origin' });
-          if (probeRes.ok) edgeRtt = Math.max(0, Math.round(performance.now() - t0));
-        } catch (_e) {}
-        const res = await fetch(location.pathname + '?check=1', { method: 'POST', credentials: 'same-origin' });
-        if (!res.ok) {
-          checkOut.textContent = '检测失败（' + res.status + '）';
-          return;
-        }
-        const info = await res.json();
-        const headLine = (edgeRtt !== null ? '本机到节点：' + edgeRtt + 'ms · ' : '') + '边缘节点：' + String(info.colo || 'local');
-        const lines = [headLine];
-        if (info.dcs && info.dcs.length) {
-          lines.push('聊天 TCP：' + info.dcs.map(d => 'DC' + d.dc + ' ' + (d.ok ? d.ms + 'ms' : '失败')).join(' · '));
-        }
-        if (info.media && info.media.length) {
-          lines.push('媒体 KWS：' + info.media.map(d => 'DC' + d.dc + ' ' + (d.ok ? d.ms + 'ms' : '失败')).join(' · '));
-        }
-        checkOut.textContent = lines.join('\n');
-      } catch (_e) {
-        checkOut.textContent = '检测请求失败，请稍后重试。';
-      } finally {
-        selfCheck.disabled = false;
-      }
-    });
-  }
-
   if (document.hidden) discard();
-  else if (canUse()) {
-    copy.disabled = reveal.disabled = false;
-    if (copyUniversal) copyUniversal.disabled = false;
-    if (openApp) openApp.disabled = false;
-  }
+  else if (canUse()) copy.disabled = reveal.disabled = false;
   setTimeout(expire, Math.max(0, limit - performance.now()));
   addEventListener('pagehide', discard);
   addEventListener('pageshow', event => {
@@ -3538,11 +3576,29 @@ function portalLinkActions() {
 
 const portalLinkSource = portalLinkActions.toString();
 
+function loginFormActions() {
+  const input = document.getElementById('password');
+  const toggle = document.getElementById('toggle-password');
+  if (!input || !toggle) return;
+  toggle.hidden = false;
+  toggle.addEventListener('click', () => {
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    toggle.textContent = show ? '隐藏' : '显示';
+    toggle.setAttribute('aria-pressed', show ? 'true' : 'false');
+    input.focus();
+  });
+}
+
+const portalLoginSource = loginFormActions.toString();
+
+const accessBrand = '<svg class="brand-lock" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10.5" width="15" height="10" rx="2.8"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></svg>Access';
+
 function portalDocument(method, title, content, { layout = '', toolbar = '', script = '', clipboard = false, status = 200, brand = '' } = {}) {
   const nonce = b64(random(18));
   const csp = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; " +
-    (script ? "connect-src 'self'; script-src 'nonce-" + nonce + "'; " : '') + "style-src 'nonce-" + nonce + "'";
-  const headerBrand = brand || 'Access';
+    (script ? "script-src 'nonce-" + nonce + "'; " : '') + "style-src 'nonce-" + nonce + "'";
+  const headerBrand = brand || accessBrand;
   const body = method === 'HEAD' ? null : `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -3573,41 +3629,23 @@ function portalResponse(method, host, secret, remainingSeconds) {
   const title = 'TGFlare';
   const link = 'tg://webproxy?server=' + encodeURIComponent(host) + '&amp;secret=' + encodeURIComponent(secret);
   const toolbar = `<form action="${logoutPath}" method="post"><button class="quiet" type="submit">退出登录</button></form>`;
-  const content = `<section class="portal-content" aria-labelledby="proxy-link">
-  <div class="portal-identity">
-    <h1 id="proxy-link">代理链接</h1>
-    <p class="host">${host}</p>
+  const content = `<section class="sheet-body" aria-labelledby="proxy-link">
+  <h1 id="proxy-link">代理链接</h1>
+  <p class="host">${host}</p>
+  <div class="vault">
+    <div class="link-field">
+      <code class="link-value" id="link" aria-label="代理链接已隐藏" data-ttl="${remainingSeconds}">•••• •••• ••••</code>
+      <button class="quiet" type="button" id="reveal" aria-controls="link" disabled>查看链接</button>
+    </div>
+    <button class="primary" type="button" id="copy" disabled>一键复制</button>
   </div>
-  <div class="portal-actions">
-    <div class="link-controls">
-      <div class="link-field">
-        <code class="link-value" id="link" aria-label="代理链接已隐藏" data-ttl="${remainingSeconds}">•••• •••• ••••</code>
-        <button class="quiet" type="button" id="reveal" aria-controls="link" disabled>查看链接</button>
-      </div>
-      <button class="primary" type="button" id="copy" disabled>一键复制</button>
-    </div>
-    <div class="extra-actions">
-      <button class="quiet" type="button" id="open-app" disabled>直接连接</button>
-      <button class="quiet" type="button" id="copy-universal" disabled>复制 t.me 链接</button>
-    </div>
-    <template id="link-data">${link}</template>
-    <p class="feedback" id="feedback" role="status">请妥善保管此链接。</p>
+  <template id="link-data">${link}</template>
+  <div class="status-row">
+    <p class="feedback" id="feedback" role="status">请妥善保管，复制后发至 Telegram 收藏夹点击启用。</p>
     <a class="home-link" id="relogin" href="${adminPath}" hidden>重新登录</a>
-    <noscript><p>请启用 JavaScript 以查看或复制代理链接。</p></noscript>
   </div>
-</section>
-<details class="portal-footer">
-  <summary>如何在 Telegram 里启用</summary>
-  <p>点击「直接连接」在当前设备拉起客户端，或点击「一键复制」/「复制 t.me 链接」粘贴到 Telegram 收藏夹后直接点击连接。支持 iOS、Android、Windows、macOS 官方客户端。</p>
-</details>
-<details class="portal-footer">
-  <summary>节点连通检测</summary>
-  <div class="check-list">
-    <p>仅在点击后执行一次同源检查，不会自动探测。</p>
-    <button class="quiet" type="button" id="self-check">开始检测</button>
-    <p class="check-output" id="check-output"></p>
-  </div>
-</details>`;
+  <noscript><p>请启用 JavaScript 以查看或复制代理链接。</p></noscript>
+</section>`;
   return portalDocument(method, title, content, { toolbar, script: portalLinkSource, clipboard: true, brand: tgflareBrand });
 }
 
@@ -3653,18 +3691,20 @@ footer{margin-top:2.5rem;padding-top:.75rem;border-top:1px solid #d9e2ec;color:#
 }
 
 function loginResponse(method, error = '', status = 200) {
-  return portalDocument(method, '登录', `<section class="portal-content" aria-labelledby="sign-in-title">
+  return portalDocument(method, '登录', `<section class="sheet-body" aria-labelledby="sign-in-title">
   <h1 id="sign-in-title">登录</h1>
+  <p class="subtitle">请输入访问密码以继续。</p>
   <form action="${adminPath}" method="post">
     <label for="password">访问密码</label>
-    <div class="link-controls">
-      <input id="password" name="password" type="password" maxlength="256" required autocomplete="current-password"${error ? ' aria-describedby="login-error"' : ''}${status === 401 ? ' aria-invalid="true" autofocus' : ''}>
-      <button class="primary" type="submit">登录</button>
+    <div class="link-field${status === 401 ? ' is-invalid' : ''}">
+      <input id="password" name="password" type="password" maxlength="256" required autocomplete="current-password" placeholder="输入管理密码"${error ? ' aria-describedby="login-error"' : ''}${status === 401 ? ' aria-invalid="true" autofocus' : ''}>
+      <button class="quiet" type="button" id="toggle-password" aria-controls="password" aria-pressed="false" hidden>显示</button>
     </div>
     ${error ? '<p id="login-error" role="alert">' + error + '</p>' : ''}
+    <button class="primary" type="submit">登录</button>
   </form>
 </section>
-<footer class="portal-footer"><a class="home-link" href="/">返回首页</a></footer>`, { status, layout: 'sign-in' });
+<footer class="sheet-footer"><a class="home-link" href="/">返回首页</a></footer>`, { status, layout: 'sign-in', script: portalLoginSource });
 }
 
 const bridgeSource = runBridge.toString();
