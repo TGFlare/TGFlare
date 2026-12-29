@@ -185,8 +185,11 @@ const textEncoder = new TextEncoder();
 const now = () => Math.floor(Date.now() / 1000);
 const hexString = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 const hex = value => Uint8Array.from(value.match(/../g), pair => Number.parseInt(pair, 16));
-const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 // A canonical 32-byte base64url token has two zero padding bits.
+const isSameOrigin = (headers, origin) => {
+  const value = headers.get('Origin');
+  return value === origin || value === origin + ':443';
+};
 const canonicalTokenPattern = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const accessCodePattern = /^[0-9a-f]{64}$/i;
 
@@ -601,12 +604,12 @@ async function routePortal(request, env, url, host, password) {
   const { pathname, search } = url;
   const { method, headers } = request;
   const read = method === 'GET' || method === 'HEAD';
-  if (pathname === logoutPath && !search && method === 'POST' && headers.get('Origin') === url.origin) {
+  if (pathname === logoutPath && !search && method === 'POST' && isSameOrigin(headers, url.origin)) {
     return portalRedirect('/');
   }
   if (pathname !== adminPath) return unavailable();
   if (method === 'POST' && !search) {
-    if (headers.get('Origin') !== url.origin ||
+    if (!isSameOrigin(headers, url.origin) ||
         headers.get('Content-Type')?.split(';', 1)[0] !== 'application/x-www-form-urlencoded' ||
         !lengthAllowed(headers, ADMIN_BODY_LIMIT)) return unavailable();
     if (!allowLogin(request, host)) return loginResponse(method, '尝试次数过多，请稍后再试。', 429);
@@ -664,7 +667,7 @@ async function routeRequest(request, env, dial, directTCP) {
 async function routeProxyRequest(request, env, url, host, dial, directTCP) {
   const { method, headers } = request;
   const path = url.pathname;
-  const sameOrigin = !headers.has('Origin') || headers.get('Origin') === url.origin;
+  const sameOrigin = !headers.has('Origin') || isSameOrigin(headers, url.origin);
   const capability = method === 'GET' && path === '/' && /^\?bridge=([A-Za-z0-9_-]{43})$/.exec(url.search)?.[1];
   const api = !url.search && sameOrigin;
   const session = api && path === '/api/v1/session' && (method === 'POST' || method === 'DELETE');
@@ -738,7 +741,7 @@ async function routeProxyRequest(request, env, url, host, dial, directTCP) {
 function parseLaneProtocol(headers) {
   const version = headers.get('Sec-WebSocket-Version');
   if (version !== null && version !== '13') return null;
-  const protocol = headers.get('Sec-WebSocket-Protocol');
+  const protocol = (headers.get('Sec-WebSocket-Protocol') ?? '').trim();
   const match = /^tproxy-lane-v1\.([A-Za-z0-9_-]{43})\.([1-9][0-9]{0,7})$/.exec(protocol ?? '');
   if (!match || Number(match[2]) > MAX_SID) return null;
   return { protocol, token: match[1], sid: Number(match[2]) };
@@ -2336,7 +2339,7 @@ function runBridge(origin, fast, bootstrap) {
   const fragment = hashMatch ? hashMatch[1] : undefined;
   try { history.replaceState(null, '', location.pathname); } catch (_e) {}
   let port, started = false, ready = false, delivered = false, closed = false, failing = false, status;
-  let startupDeadline = 0, startupTimer;
+  let startupDeadline = 0, startupTimer, initTimer = 0, onDomReady = null;
   let keepalive = Boolean(fast && fast.ka === 1);
   let lastActiveWall = Date.now();
   let ticket = '', grant = '', until = 0, wallUntil = 0, renewal;
@@ -2494,10 +2497,22 @@ function runBridge(origin, fast, bootstrap) {
     if (lastStartupLane) fail();
   }
 
+  function clearInit() {
+    if (initTimer) {
+      clearTimeout(initTimer);
+      initTimer = 0;
+    }
+    if (onDomReady && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('DOMContentLoaded', onDomReady);
+    }
+    onDomReady = null;
+  }
+
   function shutdown() {
     if (closed) return;
     closed = true;
     lifetime.abort();
+    clearInit();
     clearTimeout(startupTimer);
     clearTimeout(trafficTimer);
     if (typeof removeEventListener === 'function') removeEventListener('online', onOnline);
@@ -2562,7 +2577,7 @@ function runBridge(origin, fast, bootstrap) {
       const control = new AbortController();
       const cancel = () => control.abort();
       lifetime.signal.addEventListener('abort', cancel, { once: true });
-      const timer = setTimeout(cancel, Math.min(4500, remaining));
+      const timer = setTimeout(cancel, Math.min(6500, remaining));
       let retryAfter = 0;
       try {
         const response = await fetch(origin + path, {
@@ -2738,8 +2753,9 @@ function runBridge(origin, fast, bootstrap) {
   }
 
   function retryStartupLane(lane, ws, delayMs) {
-    if (lane.opened || lane.retried || !startupDeadline || startupDeadline - performance.now() <= 2500) return false;
-    lane.retried = true;
+    const retries = lane.retries || 0;
+    if (lane.opened || retries >= 2 || !startupDeadline || startupDeadline - performance.now() <= 2500) return false;
+    lane.retries = retries + 1;
     lane.opening = false;
     lane.socket = null;
     clearTimeout(lane.handshake);
@@ -2796,16 +2812,18 @@ function runBridge(origin, fast, bootstrap) {
       ws.onmessage = event => {
         if (closed || lane.done || lane.socket !== ws) return;
         try {
+          const payload = toArrayBuffer(event.data);
+          if (!payload) throw Error();
           let ended = false, hasData = false, credit = 0, pongs = 0, frameCount = 0;
           let boundaries;
-          eachFrame(event.data, (type, id, length, start, end, view) => {
+          eachFrame(payload, (type, id, length, start, end, view) => {
             if (id !== lane.id || ended) throw Error();
             frameCount++;
             if (type === 6 && !length) {
               pongs++;
               return;
             }
-            if (port.postFrames && (start || end < event.data.byteLength)) {
+            if (port.postFrames && (start || end < payload.byteLength)) {
               if (!boundaries) boundaries = [];
               boundaries.push(end);
             }
@@ -2833,17 +2851,17 @@ function runBridge(origin, fast, bootstrap) {
             laneFailed(lane);
             return;
           }
-          let forward = event.data;
+          let forward = payload;
           let forwardBounds = boundaries;
           if (pongs) {
             const keepSlices = [];
-            eachFrame(event.data, (type, _id, _len, start, end) => {
+            eachFrame(payload, (type, _id, _len, start, end) => {
               if (type !== 6) keepSlices.push([start, end]);
             });
             let total = 0;
             for (let i = 0; i < keepSlices.length; i++) total += keepSlices[i][1] - keepSlices[i][0];
             const joined = new Uint8Array(total);
-            const src = new Uint8Array(event.data);
+            const src = new Uint8Array(payload);
             const nextBounds = [];
             let pos = 0;
             for (let i = 0; i < keepSlices.length; i++) {
@@ -2880,7 +2898,7 @@ function runBridge(origin, fast, bootstrap) {
         if (closed || lane.done || lane.socket !== ws) return;
         if (event && event.code === 4001) { parentFailed(); return; }
         if (event && event.code === 1008) { fail(); return; }
-        if (retryStartupLane(lane, ws, 200)) return;
+        if (retryStartupLane(lane, ws, (lane.retries || 0) ? 600 : 200)) return;
         laneFailed(lane);
       };
     } catch (_e) {
@@ -2997,7 +3015,7 @@ function runBridge(origin, fast, bootstrap) {
     } catch (_e) { fail(); }
   }
 
-  function start(next) {
+  function start(next, beforeConnect) {
     if (port || closed) return;
     port = next;
     port.onmessage = event => {
@@ -3011,6 +3029,7 @@ function runBridge(origin, fast, bootstrap) {
             if (hello.byteLength !== 9 || hello.getUint32(0) !== 0x10000000 ||
                 hello.getUint32(4) !== 1 || hello.getUint8(8) !== 1) throw Error();
             started = true;
+            clearInit();
             void create(binary);
           } else if (ready) enqueue(binary);
           else throw Error();
@@ -3021,6 +3040,7 @@ function runBridge(origin, fast, bootstrap) {
       startupDeadline = performance.now() + startMs;
       startupTimer = setTimeout(fail, startMs);
       port.start();
+      if (beforeConnect) beforeConnect();
       report('connecting');
     } catch (_e) { fail(); }
   }
@@ -3043,7 +3063,8 @@ function runBridge(origin, fast, bootstrap) {
   } else if (typeof addEventListener === 'function') {
     addEventListener('visibilitychange', onVisibilityChange);
   }
-  const injected = typeof TelegramWebProxy !== 'undefined' ? TelegramWebProxy : null;
+  const injected = (typeof window !== 'undefined' && window.TelegramWebProxy) ||
+    (typeof TelegramWebProxy !== 'undefined' ? TelegramWebProxy : null);
   if (fragment && injected && typeof injected.postMessage === 'function') {
     const adapter = {
       onmessage: null,
@@ -3067,11 +3088,37 @@ function runBridge(origin, fast, bootstrap) {
       }
       if (adapter.onmessage) adapter.onmessage({ data });
     };
-    // Native clients expect the authenticated init before any status or data.
-    try {
+    const initGaps = [150, 350, 700, 1300];
+    function sendAndroidInit() {
+      if (started || closed) return;
       injected.postMessage(JSON.stringify({ t: 'tproxy-android-init', v: 1, nonce: fragment }));
-      start(adapter);
+    }
+    function scheduleInitRetry(step) {
+      if (started || closed || step >= initGaps.length) return;
+      initTimer = setTimeout(() => {
+        initTimer = 0;
+        if (started || closed) return;
+        try { sendAndroidInit(); } catch (_e) { fail(); return; }
+        scheduleInitRetry(step + 1);
+      }, initGaps[step]);
+    }
+    if (typeof document !== 'undefined' && document.readyState === 'loading' &&
+        typeof document.addEventListener === 'function') {
+      onDomReady = () => {
+        onDomReady = null;
+        try { sendAndroidInit(); } catch (_e) {}
+      };
+      document.addEventListener('DOMContentLoaded', onDomReady, { once: true });
+    }
+    // Wire adapter.onmessage before sending init, and retry idempotently in case
+    // Android WebView.getUrl() has not yet committed on microsecond 0.
+    try {
+      start(adapter, () => {
+        sendAndroidInit();
+        scheduleInitRetry(0);
+      });
     } catch (_e) {
+      clearInit();
       adapter.close();
       shutdown();
     }
@@ -3354,31 +3401,7 @@ button:disabled { opacity: 0.45; cursor: default; }
   font-size: 12.5px;
   font-weight: 500;
 }
-input {
-  width: 100%;
-  min-height: 48px;
-  padding: 0 15px;
-  border: 1px solid var(--well-edge);
-  border-radius: 13px;
-  background: var(--well);
-  color: var(--ink);
-  font-size: 15px;
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28);
-  transition: border-color 150ms ease, box-shadow 150ms ease;
-}
 input::placeholder { color: rgba(218, 228, 244, 0.34); }
-input:focus {
-  outline: none;
-  border-color: rgba(10, 132, 255, 0.65);
-  box-shadow: 0 0 0 3.5px var(--focus), inset 0 1px 2px rgba(0, 0, 0, 0.28);
-}
-input[aria-invalid=true] {
-  border-color: rgba(255, 105, 97, 0.62);
-}
-input[aria-invalid=true]:focus {
-  border-color: rgba(255, 105, 97, 0.8);
-  box-shadow: 0 0 0 3.5px rgba(255, 69, 58, 0.24), inset 0 1px 2px rgba(0, 0, 0, 0.28);
-}
 .link-field input {
   flex: 1 1 auto;
   width: auto;
@@ -3388,6 +3411,8 @@ input[aria-invalid=true]:focus {
   border: 0;
   border-radius: 0;
   background: transparent;
+  color: var(--ink);
+  font-size: 15px;
   box-shadow: none;
 }
 .link-field input:focus,
@@ -3442,7 +3467,7 @@ input:focus-visible, .link-field:focus-within { outline: none; }
   .vault { margin-top: 20px; }
   .link-field { padding: 6px 6px 6px 13px; }
   .link-field .quiet { min-height: 38px; padding: 0 12px; }
-  .primary, input { min-height: 50px; }
+  .primary { min-height: 50px; }
 }
 @media (prefers-reduced-motion: reduce) {
   main { animation: none; }
@@ -3710,9 +3735,9 @@ function loginResponse(method, error = '', status = 200) {
 const bridgeSource = runBridge.toString();
 function bridgeResponse(host, boot, fast) {
   const nonce = b64(random(18));
-  const body = '<!doctype html><meta charset="utf-8"><script nonce="' + nonce + '">' +
+  const body = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connection</title></head><body><script nonce="' + nonce + '">' +
     '(' + bridgeSource + ')(' + JSON.stringify('https://' + host) + ',' +
-    JSON.stringify(fast) + ',' + JSON.stringify(boot) + ');</script>';
+    JSON.stringify(fast) + ',' + JSON.stringify(boot) + ');</script></body></html>';
   return htmlResponse(body, [
     "default-src 'none'", "base-uri 'none'", "form-action 'none'", "frame-src 'none'",
     "frame-ancestors http://127.0.0.1:*", "connect-src 'self' wss://" + host,
