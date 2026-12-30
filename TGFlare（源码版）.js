@@ -144,6 +144,21 @@ function publicHtmlResponse(body, status = 200) {
   });
 }
 
+function disguiseHtmlResponse(body, csp, permissionsPolicy, status = 200) {
+  return new Response(body, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'private, no-cache',
+      'Referrer-Policy': 'same-origin',
+      'X-Content-Type-Options': 'nosniff',
+      'X-DNS-Prefetch-Control': 'off',
+      'Content-Security-Policy': csp,
+      'Permissions-Policy': permissionsPolicy,
+    },
+  });
+}
+
 function htmlResponse(body, csp, permissionsPolicy, { status = 200, form = false, noIndex = form } = {}) {
   return new Response(body, { status, headers: {
     ...noStore,
@@ -172,13 +187,13 @@ function packLimit(first) {
   return first >= 64 * KiB && first < 128 * KiB ? BULK_PACK : PACK;
 }
 const OPEN = 1, DATA = 2, CLOSE = 3, CREDIT = 4, PING = 5, PONG = 6, WELCOME = 17;
-const BOOTSTRAP = 1, SESSION = 2, RENEWAL = 3, PORTAL_SESSION = 4;
+const BOOTSTRAP = 1, SESSION = 2, RENEWAL = 3;
 const BOOT_LIFETIME = 120, TICKET_LIFETIME = 300, GRANT_LIFETIME = 12 * 3600;
-const FAST_TICKET_LIFETIME = 90, PORTAL_LIFETIME = 30 * 60;
+const FAST_TICKET_LIFETIME = 90, PORTAL_VIEW_TTL = 15 * 60;
 const MAX_SID = 0xffffff;
 const SESSION_EXPIRED_CLOSE = 4001;
 const ADMIN_BODY_LIMIT = 1024;
-const FIRST_TCP_WRITE_MS = 5500;
+const FIRST_TCP_WRITE_MS = 3500;
 const FIRST_PACKET_MS = 8000;
 const FIRST_PACKET_MAX_MS = 24000;
 const textEncoder = new TextEncoder();
@@ -225,11 +240,15 @@ let storedSeed;
 
 async function derivePasswordSeed(password, host) {
   const key = await subtle.importKey('raw', password, 'PBKDF2', false, ['deriveBits']);
+  // Short passwords (8-15 bytes) use 32k iterations (2x stronger while staying
+  // safely under Cloudflare Free Plan's 10ms CPU limit). Passwords >= 16 bytes
+  // retain 16k iterations so existing v0.5.x links stay 100% unchanged.
+  const iterations = password.byteLength < 16 ? 32000 : 16000;
   return subtle.deriveBits({
     name: 'PBKDF2',
     hash: 'SHA-256',
     salt: textEncoder.encode('cf-tgproxy-dashboard-v1\0' + host),
-    iterations: 16000,
+    iterations,
   }, key, 256);
 }
 
@@ -549,25 +568,31 @@ function sessionID(bootstrap) {
 
 const bearer = request => /^Bearer ([A-Za-z0-9_-]{43})$/.exec(request.headers.get('Authorization') ?? '')?.[1];
 const groupKey = (host, id) => host + '/' + b64(id);
-const portalCookie = '__Secure-site_session';
 const loginAttempts = new Map();
 let loginTimestamps = [];
 const LOGIN_WINDOW_MS = 60000;
 const MAX_LOGIN_KEYS = 512;
+const bridgeFailures = new Map();
+let bridgeFailTimestamps = [];
+const BRIDGE_FAIL_WINDOW_MS = 60000;
+const MAX_BRIDGE_FAIL_KEYS = 512;
 
 function portalPassword(env) {
   const value = env.p;
-  if (typeof value !== 'string' || value.length < 16 || value.length > 256) return null;
+  if (typeof value !== 'string' || value.length < 8 || value.length > 256) return null;
   const bytes = textEncoder.encode(value);
   return bytes.length <= 256 ? bytes : null;
+}
+
+function clientIp(request) {
+  return (request.headers.get('CF-Connecting-IP') ?? '').trim().slice(0, 64) || 'unknown';
 }
 
 function allowLogin(request, host) {
   const time = Date.now();
   const cutoff = time - LOGIN_WINDOW_MS;
   loginTimestamps = loginTimestamps.filter(ts => ts > cutoff);
-  const ip = (request.headers.get('CF-Connecting-IP') ?? '').trim().slice(0, 64) || 'unknown';
-  const key = host + '/' + ip;
+  const key = host + '/' + clientIp(request);
   const bucket = (loginAttempts.get(key) ?? []).filter(ts => ts > cutoff);
   if (bucket.length >= 8 || loginTimestamps.length >= 120) {
     if (bucket.length) loginAttempts.set(key, bucket);
@@ -587,65 +612,62 @@ function allowLogin(request, host) {
   return true;
 }
 
-function portalRedirect(location, token = '', age = 0) {
-  return new Response(null, { status: 303, headers: {
-    ...noStore, Location: location,
-    'Set-Cookie': portalCookie + '=' + token + '; Max-Age=' + age + '; Path=' + adminPath + '; Secure; HttpOnly; SameSite=Strict',
-  } });
+function bridgeFailBlocked(request, host) {
+  const cutoff = Date.now() - BRIDGE_FAIL_WINDOW_MS;
+  bridgeFailTimestamps = bridgeFailTimestamps.filter(ts => ts > cutoff);
+  if (bridgeFailTimestamps.length >= 240) return true;
+  const key = host + '/' + clientIp(request);
+  const bucket = bridgeFailures.get(key);
+  if (!bucket) return false;
+  const live = bucket.filter(ts => ts > cutoff);
+  if (!live.length) {
+    bridgeFailures.delete(key);
+    return false;
+  }
+  if (live.length !== bucket.length) bridgeFailures.set(key, live);
+  return live.length >= 12;
+}
+
+function recordBridgeFailure(request, host) {
+  const time = Date.now();
+  const cutoff = time - BRIDGE_FAIL_WINDOW_MS;
+  bridgeFailTimestamps = bridgeFailTimestamps.filter(ts => ts > cutoff);
+  const key = host + '/' + clientIp(request);
+  const bucket = (bridgeFailures.get(key) ?? []).filter(ts => ts > cutoff);
+  if (!bridgeFailures.has(key) && bridgeFailures.size >= MAX_BRIDGE_FAIL_KEYS) {
+    for (const [entryKey, list] of bridgeFailures) {
+      if (!list.some(ts => ts > cutoff)) bridgeFailures.delete(entryKey);
+    }
+    if (bridgeFailures.size >= MAX_BRIDGE_FAIL_KEYS) bridgeFailures.delete(bridgeFailures.keys().next().value);
+  }
+  bucket.push(time);
+  bridgeFailures.delete(key);
+  bridgeFailures.set(key, bucket);
+  bridgeFailTimestamps.push(time);
 }
 
 const passwordDigest = async bytes => new Uint8Array(await subtle.digest('SHA-256', bytes));
 
-async function portalSessionMAC(cfg, host, password, body) {
-  return carrierMAC(cfg, host, PORTAL_SESSION, append(await passwordDigest(password), body));
-}
-
-async function routePortal(request, env, url, host, password) {
-  const { pathname, search } = url;
+async function routePortalPost(request, env, url, host) {
   const { method, headers } = request;
-  const read = method === 'GET' || method === 'HEAD';
-  if (pathname === logoutPath && !search && method === 'POST' && isSameOrigin(headers, url.origin)) {
-    return portalRedirect('/');
+  if (!isSameOrigin(headers, url.origin) ||
+      headers.get('Content-Type')?.split(';', 1)[0] !== 'application/x-www-form-urlencoded' ||
+      !lengthAllowed(headers, ADMIN_BODY_LIMIT)) return unavailable();
+  if (!allowLogin(request, host)) return disguiseResponse(method, host, { errorKind: 'rate', status: 429 });
+  const body = await readBoundedBody(request, ADMIN_BODY_LIMIT);
+  if (!body) return disguiseResponse(method, host, { errorKind: 'invalid', status: 401 });
+  const field = disguiseFieldName(host);
+  const submitted = new URLSearchParams(new TextDecoder().decode(body)).getAll(field);
+  if (submitted.length !== 1) return unavailable();
+  const password = portalPassword(env);
+  const value = textEncoder.encode(submitted[0]);
+  if (!password || !value.length || value.length > 256 ||
+      !equalBytes(await passwordDigest(value), await passwordDigest(password))) {
+    return disguiseResponse(method, host, { errorKind: 'invalid', status: 401 });
   }
-  if (pathname !== adminPath) return unavailable();
-  if (method === 'POST' && !search) {
-    if (!isSameOrigin(headers, url.origin) ||
-        headers.get('Content-Type')?.split(';', 1)[0] !== 'application/x-www-form-urlencoded' ||
-        !lengthAllowed(headers, ADMIN_BODY_LIMIT)) return unavailable();
-    if (!allowLogin(request, host)) return loginResponse(method, '尝试次数过多，请稍后再试。', 429);
-    const body = await readBoundedBody(request, ADMIN_BODY_LIMIT);
-    const submitted = body && new URLSearchParams(new TextDecoder().decode(body)).getAll('password');
-    const value = submitted?.length === 1 && textEncoder.encode(submitted[0]);
-    if (!value || value.length > 256 ||
-        !equalBytes(await passwordDigest(value), await passwordDigest(password))) {
-      return loginResponse(method, '密码有误，请重试。', 401);
-    }
-    const cfg = await configuration(env, host, true, password).catch(() => null);
-    if (!cfg) return loginResponse(method, '页面暂时不可用。', 503);
-    const token = random(32);
-    view(token).setUint32(0, now() + PORTAL_LIFETIME);
-    token.set(await portalSessionMAC(cfg, host, password, token.subarray(0, 16)), 16);
-    return portalRedirect(adminPath, b64(token), PORTAL_LIFETIME);
-  }
-  const probe = search === '?probe=1' && method === 'HEAD';
-  if (!read || (search && search !== '?diagnostics=1' && !probe)) return unavailable();
-  const cookies = (headers.get('Cookie') ?? '').split(';').map(value => value.trim())
-    .filter(value => value.startsWith(portalCookie + '='));
-  const token = cookies.length === 1 && decodeToken(cookies[0].slice(portalCookie.length + 1));
-  const expiry = token ? view(token).getUint32(0) : 0;
-  const clock = now();
-  if (expiry <= clock || expiry > clock + PORTAL_LIFETIME + 5) return probe ? unavailable() : loginResponse(method);
-  const cfg = await configuration(env, host, false, password);
-  if (!cfg || !equalBytes(token.subarray(16), await portalSessionMAC(cfg, host, password, token.subarray(0, 16))) || expiry <= now()) {
-    return probe ? unavailable() : loginResponse(method);
-  }
-  if (probe) return new Response(null, { status: 204, headers: noStore });
-  if (search) {
-    return new Response(null, {
-      status: 303, headers: { ...noStore, Location: adminPath, 'X-Robots-Tag': 'noindex, nofollow' },
-    });
-  }
-  return portalResponse(method, host, cfg.secret, Math.max(0, expiry - now()));
+  const cfg = await configuration(env, host, true, password).catch(() => null);
+  if (!cfg) return disguiseResponse(method, host, { errorKind: 'busy', status: 503 });
+  return portalResponse(method, host, cfg.secret, PORTAL_VIEW_TTL);
 }
 
 async function routeRequest(request, env, dial, directTCP) {
@@ -654,12 +676,10 @@ async function routeRequest(request, env, dial, directTCP) {
   if (!host) return unavailable();
   const { method } = request;
   const path = url.pathname;
-  if (path === '/' && !url.search && (method === 'GET' || method === 'HEAD')) {
-    return publicHomeResponse(method, host);
-  }
-  if (path === adminPath || path === logoutPath) {
-    const password = portalPassword(env);
-    return password ? routePortal(request, env, url, host, password) : unavailable();
+  if (path === '/' && !url.search) {
+    if (method === 'GET' || method === 'HEAD') return disguiseResponse(method, host);
+    if (method === 'POST') return routePortalPost(request, env, url, host);
+    return unavailable();
   }
   return routeProxyRequest(request, env, url, host, dial, directTCP);
 }
@@ -683,6 +703,7 @@ async function routeProxyRequest(request, env, url, host, dial, directTCP) {
   const purpose = upgrade || method === 'DELETE' ? SESSION : renewal ? RENEWAL : BOOTSTRAP;
   const claims = decodeLiveToken(purpose, upgrade ? upgrade.token : token);
   if (!((capability && canonicalTokenPattern.test(capability)) || claims)) return unavailable();
+  if (capability && bridgeFailBlocked(request, host)) return unavailable();
   const password = portalPassword(env);
   if (!password) return unavailable();
 
@@ -690,7 +711,10 @@ async function routeProxyRequest(request, env, url, host, dial, directTCP) {
   if (!cfg) return unavailable();
 
   if (capability) {
-    if (!(await verifyBridge(cfg.bridgeKey, host, capability))) return unavailable();
+    if (!(await verifyBridge(cfg.bridgeKey, host, capability))) {
+      recordBridgeFailure(request, host);
+      return unavailable();
+    }
     // The verified Bridge request already authenticates the client. It can
     // carry the first ticket while the bridge validates HELLO locally.
     const issued = now();
@@ -1077,7 +1101,7 @@ const newRoute = () => ({ dial: new RouteHistory(), response: new RouteHistory()
 class UpstreamRouter {
   paths = Array.from({ length: 10 }, () => Array.from({ length: 2 }, () => ({
     failures: 0, lastFailure: 0, retryAt: 0, serial: 0, latestDial: 0,
-    responseRetryAt: 0, latestResponse: 0, ...newRoute(),
+    responseRetryAt: 0, latestResponse: 0, cooldownLevel: 0, ...newRoute(),
   })));
   preferences = Array.from({ length: 10 }, () => new RoutePreference());
 
@@ -1120,10 +1144,14 @@ class UpstreamRouter {
       path.dial.record(success ? 'success' : reason === 'timeout' ? 'timeout' : 'failed', completed - time, completed);
       if (success) {
         path.failures = path.retryAt = 0;
+        if (!path.responseRetryAt) path.cooldownLevel = 0;
       } else {
         path.failures = completed - path.lastFailure <= 30000 ? path.failures + 1 : 1;
         path.lastFailure = completed;
-        if (path.failures >= 2) path.retryAt = completed + 15000;
+        if (path.failures >= 2) {
+          path.cooldownLevel = Math.min(3, path.cooldownLevel + 1);
+          path.retryAt = completed + Math.min(60000, 15000 * (2 ** (path.cooldownLevel - 1)));
+        }
       }
     };
     record.report = (outcome, elapsed) => {
@@ -1131,7 +1159,13 @@ class UpstreamRouter {
       path.latestResponse = generation;
       const time = this.clock();
       path.response.record(outcome, elapsed, time);
-      path.responseRetryAt = outcome === 'success' ? 0 : time + 15000;
+      if (outcome === 'success') {
+        path.responseRetryAt = 0;
+        path.cooldownLevel = 0;
+      } else {
+        path.cooldownLevel = Math.min(3, path.cooldownLevel + 1);
+        path.responseRetryAt = time + Math.min(60000, 15000 * (2 ** (path.cooldownLevel - 1)));
+      }
     };
     record.limit = () => responseLimit(path.response, this.clock());
     return record;
@@ -1142,10 +1176,10 @@ const kwsRouter = new UpstreamRouter();
 
 async function dialKWS(info, signal, allowHedge) {
   try {
-    return await connectKWS(info, signal, fetch, 2800, 650, kwsRouter, allowHedge, 4200);
+    return await connectKWS(info, signal, fetch, 2200, 300, kwsRouter, allowHedge, 3400);
   } catch (error) {
     if (signal.aborted || error?.kind === 'obfuscation') throw error;
-    return connectKWS(info, signal, fetch, 1800, 400, undefined, undefined, 2200, zwsHosts(info));
+    return connectKWS(info, signal, fetch, 1600, 250, undefined, undefined, 2000, zwsHosts(info));
   }
 }
 
@@ -1240,6 +1274,7 @@ function createUpstreamDial(tcpDial, kwsDial = dialKWS, options = {}) {
   const latestDial = new Float64Array(telegramTCP.length);
   const latestResponse = new Float64Array(telegramTCP.length);
   const endpointIndexes = new Uint8Array(telegramTCP.length);
+  const failStreak = new Uint8Array(telegramTCP.length);
   const routes = options.tcpRoutes ?? Array.from({ length: 5 }, newRoute);
   const kwsRoutes = options.kwsRoutes ?? (kwsDial === dialKWS ? kwsRouter : null);
   const coldHedgeMs = options.coldHedgeMs ?? null;
@@ -1284,8 +1319,14 @@ function createUpstreamDial(tcpDial, kwsDial = dialKWS, options = {}) {
         latestResponse[index] = generation;
         const completed = Date.now();
         if (outcome !== 'init-failed') route.response.record(outcome, elapsed, completed);
-        if (outcome !== 'success') endpointIndexes[index] = (ep + 1) % count;
-        responseRetryAt[index] = outcome === 'success' ? 0 : completed + TCP_COOLDOWN_MS;
+        if (outcome === 'success') {
+          failStreak[index] = 0;
+          responseRetryAt[index] = 0;
+        } else {
+          endpointIndexes[index] = (ep + 1) % count;
+          failStreak[index] = Math.min(4, failStreak[index] + 1);
+          responseRetryAt[index] = completed + Math.min(120000, TCP_COOLDOWN_MS * (2 ** (failStreak[index] - 1)));
+        }
       };
       try {
         const peer = await tcpDial(info, child, ep);
@@ -1298,6 +1339,7 @@ function createUpstreamDial(tcpDial, kwsDial = dialKWS, options = {}) {
         if (generation >= latestDial[index]) {
           latestDial[index] = generation;
           route.dial.record('success', elapsed, completed);
+          failStreak[index] = 0;
           retryAt[index] = 0;
         }
         peerFeedback.set(peer, { report: cool, limit: () => responseLimit(route.response, Date.now()) });
@@ -1310,7 +1352,8 @@ function createUpstreamDial(tcpDial, kwsDial = dialKWS, options = {}) {
           latestDial[index] = generation;
           route.dial.record(timeout ? 'timeout' : 'failed', completed - started, completed);
           endpointIndexes[index] = (ep + 1) % count;
-          retryAt[index] = completed + TCP_COOLDOWN_MS;
+          failStreak[index] = Math.min(4, failStreak[index] + 1);
+          retryAt[index] = completed + Math.min(120000, TCP_COOLDOWN_MS * (2 ** (failStreak[index] - 1)));
         }
         throw error;
       }
@@ -1388,7 +1431,7 @@ function selectUpstream(methods, signal, delay) {
   });
 }
 
-const dialUpstream = createUpstreamDial(createTCPEngine(connect), dialKWS, { tcpRoutes, coldHedgeMs: 400 });
+const dialUpstream = createUpstreamDial(createTCPEngine(connect), dialKWS, { tcpRoutes, coldHedgeMs: 150 });
 
 async function attemptKWS(host, attempt, fetcher, timeout, record) {
   const signal = attempt.signal;
@@ -1442,12 +1485,16 @@ async function connectKWS(info, signal, fetcher = fetch, timeout = 3000, backupD
 
   const hosts = customHosts ?? kwsHosts(info);
   const order = router?.plan(info) ?? [0, 1];
+  const primaryDial = router?.path(info, order[0]).dial;
+  const effectiveBackupDelay = primaryDial && primaryDial.confident(router.clock()) && primaryDial.delayEWMA !== null
+    ? Math.min(backupDelay, Math.max(150, Math.round(primaryDial.delayEWMA * 2.2 + 70)))
+    : backupDelay;
   const attempts = [];
   const started = Date.now();
 
   return new Promise((resolve, reject) => {
     let done = false, pending = 0, backupStarted = false, parallel = false;
-    const timer = setTimeout(tryHedge, backupDelay);
+    const timer = setTimeout(tryHedge, effectiveBackupDelay);
 
     function tryHedge() {
       if (done || backupStarted || parallelBackups >= MAX_PARALLEL_BACKUPS) return;
@@ -2328,7 +2375,10 @@ function runBridge(origin, fast, bootstrap) {
   const rejected = Symbol();
   const maxQueued = 32 * 1024 * 1024;
   const socketBufferLimit = 2 * 1024 * 1024;
-  const startMs = 20000, firstUpgradeMs = 8500, firstUploadMs = 7500;
+  const startMs = 20000, firstUploadMs = 7500;
+  function startupUpgradeMs(retries) {
+    return retries === 0 ? 3500 : retries === 1 ? 5500 : 8000;
+  }
   // Include TCP fallback + KWS dialing + the maximum learned response window.
   // Worker-side failures still close ordinary silent upstreams after 5 seconds.
   const firstDataMs = 18000;
@@ -2429,7 +2479,7 @@ function runBridge(origin, fast, bootstrap) {
       lane.pongTimer = setTimeout(() => {
         lane.pongTimer = 0;
         laneFailed(lane);
-      }, PONG_TIMEOUT_MS);
+      }, forceCheck ? 4000 : PONG_TIMEOUT_MS);
     } else {
       scheduleHeartbeat(lane);
     }
@@ -2444,6 +2494,7 @@ function runBridge(origin, fast, bootstrap) {
   }
 
   function onOnline() {
+    if (ready && ticketRemaining() < 45000 && !renewal && !closed) void currentTicket();
     probeLiveLanes();
   }
 
@@ -2454,6 +2505,7 @@ function runBridge(origin, fast, bootstrap) {
       for (const lane of lanes.values()) clearHeartbeat(lane);
       return;
     }
+    if (ready && ticketRemaining() < 45000 && !renewal && !closed) void currentTicket();
     if (Date.now() - lastActiveWall >= 5000) {
       probeLiveLanes();
     } else {
@@ -2575,9 +2627,10 @@ function runBridge(origin, fast, bootstrap) {
       const remaining = deadline - performance.now();
       if (remaining <= 0) return null;
       const control = new AbortController();
-      const cancel = () => control.abort();
+      let timer;
+      const cancel = () => { clearTimeout(timer); control.abort(); };
       lifetime.signal.addEventListener('abort', cancel, { once: true });
-      const timer = setTimeout(cancel, Math.min(6500, remaining));
+      timer = setTimeout(cancel, Math.min(6500, remaining));
       let retryAfter = 0;
       try {
         const response = await fetch(origin + path, {
@@ -2778,10 +2831,14 @@ function runBridge(origin, fast, bootstrap) {
     if (lane.opening || lane.done || closed) return;
     lane.opening = true;
     try {
-      const auth = ticketRemaining() > 10000 ? ticket : await currentTicket();
+      const remainingTicket = ticketRemaining();
+      if (remainingTicket > 10000 && remainingTicket < 45000 && !renewal && !closed) {
+        void currentTicket();
+      }
+      const auth = remainingTicket > 10000 ? ticket : await currentTicket();
       if (closed || lane.done) return;
       if (!auth) { laneFailed(lane); return; }
-      const upgradeMs = delivered ? 8000 : firstUpgradeMs;
+      const upgradeMs = delivered ? 8000 : startupUpgradeMs(lane.retries || 0);
       const remaining = startupDeadline ? startupDeadline - performance.now() : upgradeMs;
       if (remaining <= 0) { fail(); return; }
       const handshakeMs = Math.min(upgradeMs, remaining);
@@ -2898,7 +2955,7 @@ function runBridge(origin, fast, bootstrap) {
         if (closed || lane.done || lane.socket !== ws) return;
         if (event && event.code === 4001) { parentFailed(); return; }
         if (event && event.code === 1008) { fail(); return; }
-        if (retryStartupLane(lane, ws, (lane.retries || 0) ? 600 : 200)) return;
+        if (retryStartupLane(lane, ws, (lane.retries || 0) ? 300 : 80)) return;
         laneFailed(lane);
       };
     } catch (_e) {
@@ -3088,7 +3145,7 @@ function runBridge(origin, fast, bootstrap) {
       }
       if (adapter.onmessage) adapter.onmessage({ data });
     };
-    const initGaps = [150, 350, 700, 1300];
+    const initGaps = [40, 120, 300, 700, 1300];
     function sendAndroidInit() {
       if (started || closed) return;
       injected.postMessage(JSON.stringify({ t: 'tproxy-android-init', v: 1, nonce: fragment }));
@@ -3125,9 +3182,6 @@ function runBridge(origin, fast, bootstrap) {
   }
 }
 
-const adminPath = '/admin';
-const logoutPath = adminPath + '/logout';
-
 const portalStyles = `
 :root {
   color-scheme: dark;
@@ -3146,9 +3200,6 @@ const portalStyles = `
   --btn-copied: #2ca857;
   --btn-copied-hover: #33b660;
   --focus: rgba(10, 132, 255, 0.34);
-  --danger-ink: #ff8a80;
-  --danger-bg: rgba(255, 69, 58, 0.11);
-  --danger-edge: rgba(255, 105, 97, 0.28);
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
   background: #0b1629;
   color: var(--ink);
@@ -3189,7 +3240,6 @@ main {
     0 24px 64px rgba(2, 8, 20, 0.56);
   animation: sheet-enter 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
-main.sign-in { max-width: 396px; }
 @keyframes sheet-enter {
   from { opacity: 0; transform: translateY(6px) scale(0.992); }
   to { opacity: 1; transform: translateY(0) scale(1); }
@@ -3213,15 +3263,7 @@ h1, p, form { margin: 0; }
   letter-spacing: -0.01em;
 }
 .brand-mark { width: 22px; height: 22px; flex: none; }
-.brand-lock {
-  width: 17px;
-  height: 17px;
-  flex: none;
-  color: rgba(235, 241, 250, 0.72);
-}
-.sheet-body {
-  padding-top: 26px;
-}
+.sheet-body { padding-top: 26px; }
 h1 {
   font-size: 23px;
   font-weight: 600;
@@ -3236,18 +3278,12 @@ h1 {
   letter-spacing: -0.005em;
   overflow-wrap: anywhere;
 }
-.subtitle {
-  margin-top: 5px;
-  color: var(--ink-secondary);
-  font-size: 13.5px;
-  line-height: 1.48;
-}
 .vault {
   margin-top: 24px;
   display: grid;
   gap: 12px;
 }
-button, input, .home-link { color: inherit; font: inherit; }
+button, .home-link { color: inherit; font: inherit; }
 button {
   cursor: pointer;
   border: 0;
@@ -3266,15 +3302,14 @@ button:disabled { opacity: 0.45; cursor: default; }
   font-size: 13px;
   font-weight: 500;
   white-space: nowrap;
+  text-decoration: none;
   transition: background-color 140ms ease, color 140ms ease;
 }
 .quiet:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.08);
   color: var(--ink);
 }
-.quiet:active:not(:disabled) {
-  background: rgba(255, 255, 255, 0.12);
-}
+.quiet:active:not(:disabled) { background: rgba(255, 255, 255, 0.12); }
 .panel-header .quiet { margin-inline-end: -6px; }
 .link-field {
   display: flex;
@@ -3389,54 +3424,6 @@ button:disabled { opacity: 0.45; cursor: default; }
   overflow-wrap: anywhere;
 }
 .feedback[data-result] { color: rgba(168, 212, 255, 0.92); }
-.sign-in form {
-  margin-top: 22px;
-  display: grid;
-  gap: 12px;
-}
-.sign-in label {
-  display: block;
-  margin-bottom: -4px;
-  color: rgba(235, 241, 250, 0.72);
-  font-size: 12.5px;
-  font-weight: 500;
-}
-input::placeholder { color: rgba(218, 228, 244, 0.34); }
-.link-field input {
-  flex: 1 1 auto;
-  width: auto;
-  min-width: 0;
-  min-height: 36px;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--ink);
-  font-size: 15px;
-  box-shadow: none;
-}
-.link-field input:focus,
-.link-field input[aria-invalid=true]:focus {
-  outline: none;
-  border-color: transparent;
-  box-shadow: none;
-}
-.link-field.is-invalid {
-  border-color: rgba(255, 105, 97, 0.62);
-}
-.link-field.is-invalid:focus-within {
-  border-color: rgba(255, 105, 97, 0.8);
-  box-shadow: 0 0 0 3.5px rgba(255, 69, 58, 0.24), inset 0 1px 2px rgba(0, 0, 0, 0.28);
-}
-[role=alert] {
-  padding: 9px 12px;
-  border: 1px solid var(--danger-edge);
-  border-radius: 10px;
-  background: var(--danger-bg);
-  color: var(--danger-ink);
-  font-size: 13px;
-  line-height: 1.45;
-}
 .home-link {
   display: inline-flex;
   align-items: center;
@@ -3447,18 +3434,10 @@ input::placeholder { color: rgba(218, 228, 244, 0.34); }
   transition: color 140ms ease;
 }
 .home-link:hover { color: var(--ink); }
-#relogin {
-  color: #6cb4ff;
-  font-weight: 500;
-}
+#relogin { color: #6cb4ff; font-weight: 500; }
 #relogin:hover { color: #96cbff; }
-.sheet-footer {
-  margin-top: 22px;
-  padding-top: 14px;
-  border-top: 1px solid var(--hairline);
-}
 :focus-visible { outline: 2px solid #0a84ff; outline-offset: 2px; }
-input:focus-visible, .link-field:focus-within { outline: none; }
+.link-field:focus-within { outline: none; }
 ::selection { background: rgba(10, 132, 255, 0.45); color: #fff; }
 @media (max-width: 520px) {
   body { padding: 16px; }
@@ -3471,10 +3450,10 @@ input:focus-visible, .link-field:focus-within { outline: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   main { animation: none; }
-  .quiet, .link-field, .primary, #copy::before, input, .home-link { transition: none; }
+  .quiet, .link-field, .primary, #copy::before, .home-link { transition: none; }
 }
 @media (forced-colors: active) {
-  main, .link-field, input, .primary, .link-field .quiet, [role=alert] { border: 1px solid ButtonText; }
+  main, .link-field, .primary, .link-field .quiet { border: 1px solid ButtonText; }
   .quiet, .primary { color: ButtonText; }
   :focus-visible { outline-color: Highlight; }
 }
@@ -3496,7 +3475,6 @@ function portalLinkActions() {
   const wallLimit = Date.now() + Math.max(0, limit - performance.now());
   let hideTimer;
   let copyTimer;
-  let reloading = false;
 
   function resetCopy() {
     clearTimeout(copyTimer);
@@ -3543,12 +3521,6 @@ function portalLinkActions() {
     return false;
   }
 
-  function refresh() {
-    if (credential || document.hidden || reloading) return;
-    reloading = true;
-    location.reload();
-  }
-
   reveal.addEventListener('click', () => {
     if (!canUse()) return;
     if (link.textContent === mask) show(15000);
@@ -3587,14 +3559,21 @@ function portalLinkActions() {
     }
   });
 
-  if (document.hidden) discard();
+  if (document.hidden) hide();
   else if (canUse()) copy.disabled = reveal.disabled = false;
   setTimeout(expire, Math.max(0, limit - performance.now()));
   addEventListener('pagehide', discard);
   addEventListener('pageshow', event => {
-    if (event.persisted) refresh();
+    if (event.persisted && !credential) expire();
   });
-  const onVis = () => (document.hidden ? discard() : refresh());
+  const onVis = () => {
+    if (document.hidden) {
+      hide();
+      return;
+    }
+    if (!credential) expire();
+    else canUse();
+  };
   if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', onVis);
   else addEventListener('visibilitychange', onVis);
 }
@@ -3602,14 +3581,14 @@ function portalLinkActions() {
 const portalLinkSource = portalLinkActions.toString();
 
 function loginFormActions() {
-  const input = document.getElementById('password');
-  const toggle = document.getElementById('toggle-password');
+  const input = document.getElementById('k');
+  const toggle = document.getElementById('t');
   if (!input || !toggle) return;
   toggle.hidden = false;
   toggle.addEventListener('click', () => {
     const show = input.type === 'password';
     input.type = show ? 'text' : 'password';
-    toggle.textContent = show ? '隐藏' : '显示';
+    toggle.textContent = show ? 'Hide' : 'Show';
     toggle.setAttribute('aria-pressed', show ? 'true' : 'false');
     input.focus();
   });
@@ -3617,119 +3596,238 @@ function loginFormActions() {
 
 const portalLoginSource = loginFormActions.toString();
 
-const accessBrand = '<svg class="brand-lock" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10.5" width="15" height="10" rx="2.8"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></svg>Access';
+const tgflareBrand = '<svg class="brand-mark" aria-hidden="true" viewBox="0 0 64 64"><path fill="#ff9947" d="M1 57Q13 40 32 39Q14 47 1 57"/><path fill="#fff" d="M4 25 62 4 23 34Z"/><path fill="#48beff" d="M23 34 62 4 43 54 29 39 51 15Z"/><path fill="#ff9947" d="M23 34 51 15 29 39 20 46Z"/></svg>TGFlare';
 
-function portalDocument(method, title, content, { layout = '', toolbar = '', script = '', clipboard = false, status = 200, brand = '' } = {}) {
+function portalResponse(method, host, secret, remainingSeconds = 900) {
   const nonce = b64(random(18));
-  const csp = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; " +
-    (script ? "script-src 'nonce-" + nonce + "'; " : '') + "style-src 'nonce-" + nonce + "'";
-  const headerBrand = brand || accessBrand;
+  const csp = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'nonce-" + nonce + "'; style-src 'nonce-" + nonce + "'";
+  const link = 'tg://webproxy?server=' + encodeURIComponent(host) + '&amp;secret=' + encodeURIComponent(secret);
   const body = method === 'HEAD' ? null : `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${title}</title>
+<title>TGFlare</title>
 <style nonce="${nonce}">${portalStyles}</style>
 </head>
 <body>
-<main class="${layout}">
+<main>
   <header class="panel-header">
-    <p class="brand">${headerBrand}</p>
-    ${toolbar}
+    <p class="brand">${tgflareBrand}</p>
+    <a class="quiet" href="/">退出登录</a>
   </header>
-  ${content}
+  <section class="sheet-body" aria-labelledby="proxy-link">
+    <h1 id="proxy-link">代理链接</h1>
+    <p class="host">${host}</p>
+    <div class="vault">
+      <div class="link-field">
+        <code class="link-value" id="link" aria-label="代理链接已隐藏" data-ttl="${remainingSeconds}">•••• •••• ••••</code>
+        <button class="quiet" type="button" id="reveal" aria-controls="link" disabled>查看链接</button>
+      </div>
+      <button class="primary" type="button" id="copy" disabled>一键复制</button>
+    </div>
+    <template id="link-data">${link}</template>
+    <div class="status-row">
+      <p class="feedback" id="feedback" role="status">请妥善保管，复制后发至 Telegram 收藏夹点击启用。</p>
+      <a class="home-link" id="relogin" href="/" hidden>重新登录</a>
+    </div>
+    <noscript><p>请启用 JavaScript 以查看或复制代理链接。</p></noscript>
+  </section>
 </main>
-${script ? '<script nonce="' + nonce + '">(' + script + ')();</script>' : ''}
+<script nonce="${nonce}">(${portalLinkSource})();</script>
 </body>
 </html>`;
-  const clipboardPolicy = clipboard ? '(self)' : '()';
-  return htmlResponse(body, csp, permissions + ', clipboard-read=(), clipboard-write=' + clipboardPolicy,
-    { status, form: true });
+  return htmlResponse(body, csp, permissions + ', clipboard-read=(), clipboard-write=(self)', { form: true });
 }
 
-const tgflareBrand = '<svg class="brand-mark" aria-hidden="true" viewBox="0 0 64 64"><path fill="#ff9947" d="M1 57Q13 40 32 39Q14 47 1 57"/><path fill="#fff" d="M4 25 62 4 23 34Z"/><path fill="#48beff" d="M23 34 62 4 43 54 29 39 51 15Z"/><path fill="#ff9947" d="M23 34 51 15 29 39 20 46Z"/></svg>TGFlare';
+const disguiseFields = ['code', 'key', 'passphrase', 'access', 'pin', 'token'];
 
-function portalResponse(method, host, secret, remainingSeconds) {
-  const title = 'TGFlare';
-  const link = 'tg://webproxy?server=' + encodeURIComponent(host) + '&amp;secret=' + encodeURIComponent(secret);
-  const toolbar = `<form action="${logoutPath}" method="post"><button class="quiet" type="submit">退出登录</button></form>`;
-  const content = `<section class="sheet-body" aria-labelledby="proxy-link">
-  <h1 id="proxy-link">代理链接</h1>
-  <p class="host">${host}</p>
-  <div class="vault">
-    <div class="link-field">
-      <code class="link-value" id="link" aria-label="代理链接已隐藏" data-ttl="${remainingSeconds}">•••• •••• ••••</code>
-      <button class="quiet" type="button" id="reveal" aria-controls="link" disabled>查看链接</button>
-    </div>
-    <button class="primary" type="button" id="copy" disabled>一键复制</button>
-  </div>
-  <template id="link-data">${link}</template>
-  <div class="status-row">
-    <p class="feedback" id="feedback" role="status">请妥善保管，复制后发至 Telegram 收藏夹点击启用。</p>
-    <a class="home-link" id="relogin" href="${adminPath}" hidden>重新登录</a>
-  </div>
-  <noscript><p>请启用 JavaScript 以查看或复制代理链接。</p></noscript>
-</section>`;
-  return portalDocument(method, title, content, { toolbar, script: portalLinkSource, clipboard: true, brand: tgflareBrand });
-}
-
-const publicThemes = [
-  ['Field Notes', 'A lightweight archive of engineering notes, architecture checklists, and static reference drafts.', 'Updated periodically.'],
-  ['Static Archive', 'Compact reference documentation and plain-text technical summaries served directly from static templates.', 'Read-only edition.'],
-  ['Service Reference', 'Internal documentation index covering configuration conventions, caching notes, and maintenance logs.', 'Reference snapshot.'],
-  ['Build Journal', 'Short write-ups on release packaging, regression habits, and reproducible static builds.', 'Published quietly.'],
+const disguiseArchetypes = [
+  {
+    eyebrow: 'Draft Review',
+    title: 'Protected Draft',
+    summary: 'This working copy is kept private while edits are underway. Enter the passcode to open it.',
+    label: 'Passcode',
+    placeholder: 'Enter passcode',
+    button: 'Continue',
+    footer: 'Unpublished document copy.',
+    invalid: 'Passcode not recognized. Please try again.',
+    rate: 'Too many attempts. Please wait a moment and try again.',
+    busy: 'Document service is temporarily unavailable.',
+  },
+  {
+    eyebrow: 'Staging',
+    title: 'Preview Environment',
+    summary: 'Access to this pre-release snapshot is restricted to reviewers with a shared access key.',
+    label: 'Access key',
+    placeholder: 'Enter access key',
+    button: 'Open preview',
+    footer: 'Non-production preview build.',
+    invalid: 'Access key not recognized. Please check and retry.',
+    rate: 'Rate limit reached. Please retry shortly.',
+    busy: 'Preview environment is temporarily unavailable.',
+  },
+  {
+    eyebrow: 'Archive',
+    title: 'Shared Archive',
+    summary: 'This static collection contains read-only reference files shared outside the public index.',
+    label: 'Archive key',
+    placeholder: 'Enter archive key',
+    button: 'Unlock',
+    footer: 'Read-only static bundle.',
+    invalid: 'Incorrect archive key. Try again.',
+    rate: 'Too many requests. Please wait before trying again.',
+    busy: 'Archive is temporarily unavailable.',
+  },
+  {
+    eyebrow: 'Review Copy',
+    title: 'Client Proof',
+    summary: 'A private review page prepared for feedback prior to final delivery. Enter your review code below.',
+    label: 'Review code',
+    placeholder: 'Enter review code',
+    button: 'View proof',
+    footer: 'Prepared for review.',
+    invalid: 'Review code not accepted. Please verify and retry.',
+    rate: 'Too many tries. Please pause briefly before retrying.',
+    busy: 'Review copy is temporarily unavailable.',
+  },
+  {
+    eyebrow: 'Reference',
+    title: 'Internal Reference',
+    summary: 'Configuration checklists and plain-text technical notes intended for team circulation only.',
+    label: 'Entry code',
+    placeholder: 'Enter entry code',
+    button: 'Proceed',
+    footer: 'Reference edition.',
+    invalid: 'Entry code not valid. Please try again.',
+    rate: 'Attempt limit reached. Please try again later.',
+    busy: 'Reference index is temporarily unavailable.',
+  },
+  {
+    eyebrow: 'Release',
+    title: 'Release Gate',
+    summary: 'Release notes and verification artifacts for this milestone are gated until sign-off completes.',
+    label: 'Gate passphrase',
+    placeholder: 'Enter passphrase',
+    button: 'Enter',
+    footer: 'Milestone verification package.',
+    invalid: 'Passphrase did not match. Please try again.',
+    rate: 'Too many attempts. Please wait a minute.',
+    busy: 'Release package is temporarily unavailable.',
+  },
+  {
+    eyebrow: 'Notebook',
+    title: 'Project Notes',
+    summary: 'Short architecture drafts and meeting summaries kept off search indexes while active.',
+    label: 'Note password',
+    placeholder: 'Enter password',
+    button: 'Open notes',
+    footer: 'Updated periodically.',
+    invalid: 'Incorrect password. Please try again.',
+    rate: 'Too many attempts. Please slow down and retry.',
+    busy: 'Notebook is temporarily unavailable.',
+  },
+  {
+    eyebrow: 'Reading Room',
+    title: 'Private Reader',
+    summary: 'A focused reading view for long-form technical drafts shared via direct link.',
+    label: 'Reader key',
+    placeholder: 'Enter reader key',
+    button: 'Read',
+    footer: 'Direct-link edition.',
+    invalid: 'Reader key not recognized. Please try again.',
+    rate: 'Too many attempts. Please try again shortly.',
+    busy: 'Reader view is temporarily unavailable.',
+  },
 ];
 
-function publicHomeResponse(method, host = '') {
-  let hash = 0;
-  for (let i = 0; i < host.length; i++) hash = (hash * 31 + host.charCodeAt(i)) >>> 0;
-  const [title, summary, footer] = publicThemes[hash % publicThemes.length];
-  const label = host ? host.split('.')[0].replace(/[^a-zA-Z0-9-]/g, '') || title : title;
+const disguisePalettes = [
+  // Clean paper light
+  { scheme: 'light', bg: '#f6f7f9', card: '#ffffff', edge: '#e2e6ed', ink: '#18202c', muted: '#5a6577', well: '#f8f9fb', wellEdge: '#cfd6e2', btn: '#1d4ed8', btnHover: '#1e40af', btnInk: '#ffffff', accent: '#1d4ed8', errBg: '#fef2f2', errEdge: '#fecaca', errInk: '#991b1b', font: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' },
+  // Warm ivory editorial
+  { scheme: 'light', bg: '#f5f1e8', card: '#fdfbf7', edge: '#e4dccd', ink: '#262118', muted: '#6b6252', well: '#f8f4ec', wellEdge: '#d6ccb8', btn: '#2d261c', btnHover: '#17130e', btnInk: '#fdfbf7', accent: '#8c5a2b', errBg: '#fbf2ef', errEdge: '#e8c4b8', errInk: '#7d2f1a', font: 'Iowan Old Style, "Palatino Linotype", Georgia, serif' },
+  // Cool slate light
+  { scheme: 'light', bg: '#edf1f5', card: '#f9fbfd', edge: '#d5dde7', ink: '#16202e', muted: '#536275', well: '#ffffff', wellEdge: '#c6d1df', btn: '#0f766e', btnHover: '#115e59', btnInk: '#ffffff', accent: '#0f766e', errBg: '#fdf2f2', errEdge: '#f5c2c7', errInk: '#842029', font: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' },
+  // Soft neutral gray
+  { scheme: 'light', bg: '#f2f2f0', card: '#ffffff', edge: '#dededb', ink: '#1f1f1d', muted: '#60605a', well: '#f7f7f5', wellEdge: '#d0d0ca', btn: '#262624', btnHover: '#111110', btnInk: '#ffffff', accent: '#4b5563', errBg: '#fdf3f2', errEdge: '#f3c6c0', errInk: '#8a2c22', font: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif' },
+  // Crisp charcoal dark
+  { scheme: 'dark', bg: '#111316', card: '#191c21', edge: '#2a2f38', ink: '#eef1f5', muted: '#959fad', well: '#101216', wellEdge: '#323844', btn: '#e6eaf0', btnHover: '#ffffff', btnInk: '#111316', accent: '#9bb4d8', errBg: 'rgba(239,68,68,0.12)', errEdge: 'rgba(248,113,113,0.34)', errInk: '#fca5a5', font: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' },
+  // Subtle pine dark
+  { scheme: 'dark', bg: '#0f1615', card: '#16201e', edge: '#253532', ink: '#eaf1ef', muted: '#8fa5a0', well: '#0d1312', wellEdge: '#2e423e', btn: '#2c8a7b', btnHover: '#359e8d', btnInk: '#f4fbf9', accent: '#5db9a8', errBg: 'rgba(248,113,113,0.11)', errEdge: 'rgba(248,113,113,0.32)', errInk: '#fda4af', font: 'system-ui, -apple-system, "Segoe UI", sans-serif' },
+];
+
+function hostHash(host) {
+  let h = 2166136261;
+  for (let i = 0; i < host.length; i++) {
+    h ^= host.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function disguiseFieldName(host = '') {
+  const h = hostHash(host);
+  return disguiseFields[(h >>> 7) % disguiseFields.length];
+}
+
+function escapeAttr(value) {
+  return String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+}
+
+function disguiseResponse(method, host = '', { errorKind = '', status = 200 } = {}) {
+  const h = hostHash(host);
+  const arch = disguiseArchetypes[h % disguiseArchetypes.length];
+  const pal = disguisePalettes[(h >>> 3) % disguisePalettes.length];
+  const layout = (h >>> 11) % 3;
+  const field = disguiseFieldName(host);
+  const labelHost = escapeAttr(host ? host.split('.')[0].replace(/[^a-zA-Z0-9-]/g, '') || arch.eyebrow : arch.eyebrow);
+  const error = errorKind === 'invalid' ? arch.invalid : errorKind === 'rate' ? arch.rate : errorKind === 'busy' ? arch.busy : '';
+  const nonce = b64(random(18));
+  const csp = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'nonce-" + nonce + "'; style-src 'nonce-" + nonce + "'";
+
+  const layoutCss = layout === 0
+    ? 'body{display:flex;align-items:center;justify-content:center;padding:24px}main{width:100%;max-width:420px;padding:32px;border-radius:14px;border:1px solid var(--edge);background:var(--card);box-shadow:0 10px 30px rgba(0,0,0,.06)}'
+    : layout === 1
+      ? 'body{padding:clamp(32px,9vh,88px) 24px}main{max-width:520px;margin:0 auto;padding:28px 0;border-top:2px solid var(--accent)}'
+      : 'body{padding:0}header.bar{border-bottom:1px solid var(--edge);background:var(--card);padding:14px 24px;font-size:13px;color:var(--muted)}header.bar strong{color:var(--ink);font-weight:600;margin-right:10px}.wrap{max-width:440px;margin:clamp(40px,10vh,96px) auto;padding:0 24px}main{padding:28px;border:1px solid var(--edge);border-radius:10px;background:var(--card)}';
+
+  const css = `:root{color-scheme:${pal.scheme};--bg:${pal.bg};--card:${pal.card};--edge:${pal.edge};--ink:${pal.ink};--muted:${pal.muted};--well:${pal.well};--well-edge:${pal.wellEdge};--btn:${pal.btn};--btn-hover:${pal.btnHover};--btn-ink:${pal.btnInk};--accent:${pal.accent};--err-bg:${pal.errBg};--err-edge:${pal.errEdge};--err-ink:${pal.errInk};font:15px/1.55 ${pal.font};background:var(--bg);color:var(--ink);-webkit-font-smoothing:antialiased}*,*::before,*::after{box-sizing:border-box}[hidden]{display:none!important}body{min-height:100vh;min-height:100svh;margin:0}h1,p,form{margin:0}${layoutCss}.tag{display:inline-block;margin-bottom:10px;font-size:11.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--accent)}h1{font-size:24px;font-weight:650;line-height:1.25;letter-spacing:-.02em}.desc{margin-top:8px;color:var(--muted);font-size:14.5px;line-height:1.58}form{margin-top:22px;display:grid;gap:12px}label{font-size:13px;font-weight:550;color:var(--ink);margin-bottom:-4px}.field{display:flex;align-items:center;gap:8px;min-height:46px;padding:4px 6px 4px 12px;border:1px solid var(--well-edge);border-radius:8px;background:var(--well)}.field:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 18%,transparent)}.field.inv{border-color:var(--err-ink)}input{flex:1 1 auto;min-width:0;min-height:36px;border:0;background:transparent;color:var(--ink);font:inherit;outline:none}.tog{flex:none;border:0;background:transparent;color:var(--muted);font:500 12.5px/1 inherit;padding:8px 10px;border-radius:6px;cursor:pointer}.tog:hover{color:var(--ink)}.err{padding:9px 12px;border:1px solid var(--err-edge);border-radius:8px;background:var(--err-bg);color:var(--err-ink);font-size:13px;line-height:1.45}.go{min-height:46px;padding:0 18px;border:0;border-radius:8px;background:var(--btn);color:var(--btn-ink);font:600 14.5px/1 inherit;cursor:pointer;transition:background-color 140ms ease}.go:hover{background:var(--btn-hover)}footer{margin-top:20px;padding-top:14px;border-top:1px solid var(--edge);font-size:12.5px;color:var(--muted);display:flex;justify-content:space-between;gap:12px}.site-id{overflow-wrap:anywhere}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.field input:focus-visible{outline:none}@media(max-width:480px){main{padding:22px 18px}.wrap{margin:32px auto;padding:0 16px}.go,.field{min-height:48px}}`;
+
+  const inner = `<main>
+  ${layout === 2 ? '' : `<p class="tag">${arch.eyebrow}</p>`}
+  <h1>${arch.title}</h1>
+  <p class="desc">${arch.summary}</p>
+  <form action="/" method="post">
+    <label for="k">${arch.label}</label>
+    <div class="field${errorKind === 'invalid' ? ' inv' : ''}">
+      <input id="k" name="${field}" type="password" maxlength="256" required autocomplete="current-password" placeholder="${arch.placeholder}"${error ? ' aria-describedby="m"' : ''}${errorKind === 'invalid' ? ' aria-invalid="true" autofocus' : ''}>
+      <button class="tog" type="button" id="t" aria-controls="k" aria-pressed="false" hidden>Show</button>
+    </div>
+    ${error ? `<p class="err" id="m" role="alert">${error}</p>` : ''}
+    <button class="go" type="submit">${arch.button}</button>
+  </form>
+  <footer><span>${arch.footer}</span><span class="site-id">${labelHost}</span></footer>
+</main>`;
+
+  const wrapped = layout === 2
+    ? `<header class="bar"><strong>${labelHost}</strong>${arch.eyebrow}</header><div class="wrap">${inner}</div>`
+    : inner;
+
   const body = method === 'HEAD' ? null : `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${title}</title>
-<style>
-:root{color-scheme:light dark;font:16px/1.65 system-ui,-apple-system,Segoe UI,sans-serif}
-body{max-width:42rem;margin:10vh auto;padding:0 1.25rem;color:#1f2933}
-header{border-bottom:1px solid #d9e2ec;padding-bottom:.75rem;margin-bottom:1.5rem}
-h1{font-size:1.75rem;margin:0;letter-spacing:-.02em}
-.meta{color:#52606d;font-size:.875rem;margin:.35rem 0 0}
-main p{margin:0 0 1rem}
-footer{margin-top:2.5rem;padding-top:.75rem;border-top:1px solid #d9e2ec;color:#616e7c;font-size:.85rem}
-@media (prefers-color-scheme:dark){body{background:#12161c;color:#e4e7eb}header,footer{border-color:#2f3742}.meta,footer{color:#9aa5b1}}
-</style>
+<title>${arch.title}</title>
+<style nonce="${nonce}">${css}</style>
 </head>
 <body>
-<header><h1>${title}</h1><p class="meta">${label}</p></header>
-<main>
-<p>${summary}</p>
-<p>Nothing requires interaction on this page. Individual documents are published directly at their canonical paths when available.</p>
-</main>
-<footer>${footer}</footer>
+${wrapped}
+<script nonce="${nonce}">(${portalLoginSource})();</script>
 </body>
 </html>`;
-  return publicHtmlResponse(body);
-}
 
-function loginResponse(method, error = '', status = 200) {
-  return portalDocument(method, '登录', `<section class="sheet-body" aria-labelledby="sign-in-title">
-  <h1 id="sign-in-title">登录</h1>
-  <p class="subtitle">请输入访问密码以继续。</p>
-  <form action="${adminPath}" method="post">
-    <label for="password">访问密码</label>
-    <div class="link-field${status === 401 ? ' is-invalid' : ''}">
-      <input id="password" name="password" type="password" maxlength="256" required autocomplete="current-password" placeholder="输入管理密码"${error ? ' aria-describedby="login-error"' : ''}${status === 401 ? ' aria-invalid="true" autofocus' : ''}>
-      <button class="quiet" type="button" id="toggle-password" aria-controls="password" aria-pressed="false" hidden>显示</button>
-    </div>
-    ${error ? '<p id="login-error" role="alert">' + error + '</p>' : ''}
-    <button class="primary" type="submit">登录</button>
-  </form>
-</section>
-<footer class="sheet-footer"><a class="home-link" href="/">返回首页</a></footer>`, { status, layout: 'sign-in', script: portalLoginSource });
+  return disguiseHtmlResponse(body, csp, permissions + ', clipboard-read=(), clipboard-write=()', status);
 }
 
 const bridgeSource = runBridge.toString();
