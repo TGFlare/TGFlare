@@ -126,7 +126,6 @@ const noStore = {
   'Cache-Control': 'no-store',
   'Referrer-Policy': 'no-referrer',
   'X-Content-Type-Options': 'nosniff',
-  'X-DNS-Prefetch-Control': 'off',
 };
 const permissions = 'autoplay=(), camera=(), microphone=(), geolocation=(), display-capture=(), payment=(), usb=(), hid=(), serial=()';
 
@@ -144,7 +143,7 @@ function publicHtmlResponse(body, status = 200) {
   });
 }
 
-function disguiseHtmlResponse(body, csp, permissionsPolicy, status = 200) {
+function disguiseHtmlResponse(body, csp, status = 200) {
   return new Response(body, {
     status,
     headers: {
@@ -152,9 +151,7 @@ function disguiseHtmlResponse(body, csp, permissionsPolicy, status = 200) {
       'Cache-Control': 'private, no-cache',
       'Referrer-Policy': 'same-origin',
       'X-Content-Type-Options': 'nosniff',
-      'X-DNS-Prefetch-Control': 'off',
       'Content-Security-Policy': csp,
-      'Permissions-Policy': permissionsPolicy,
     },
   });
 }
@@ -165,6 +162,7 @@ function htmlResponse(body, csp, permissionsPolicy, { status = 200, form = false
     // Navigation form POSTs can send Origin: null under no-referrer.
     'Referrer-Policy': form ? 'same-origin' : noStore['Referrer-Policy'],
     ...(noIndex && { 'X-Robots-Tag': 'noindex, nofollow' }),
+    'X-DNS-Prefetch-Control': 'off',
     'Content-Type': 'text/html; charset=utf-8',
     'Content-Security-Policy': csp,
     'Permissions-Policy': permissionsPolicy,
@@ -179,6 +177,8 @@ const SOCKET_BUFFER = 2 * MiB;
 const LANE_BUFFER_LIMIT = 32 * MiB;
 const SESSION_BUFFER_LIMIT = 36 * MiB;
 const INSTANCE_BUFFER_LIMIT = 40 * MiB;
+const CHAT_RESERVE_SESSION = 4 * MiB;
+const CHAT_RESERVE_INSTANCE = 6 * MiB;
 const MAX_MESSAGE = 2 * MiB;
 const MAX_FRAME = MiB;
 const PACK = 32 * KiB, BULK_PACK = 256 * KiB;
@@ -193,7 +193,11 @@ const FAST_TICKET_LIFETIME = 90, PORTAL_VIEW_TTL = 15 * 60;
 const MAX_SID = 0xffffff;
 const SESSION_EXPIRED_CLOSE = 4001;
 const ADMIN_BODY_LIMIT = 1024;
-const FIRST_TCP_WRITE_MS = 3500;
+const FIRST_TCP_WRITE_MS = 5500;
+const STANDBY_CHECK_MS = 3000;
+const VERIFY_AFTER_MS = 300;
+const VERIFIED_CHECK_MS = 600;
+const VERIFIED_CHECK_MAX_MS = 1200;
 const FIRST_PACKET_MS = 8000;
 const FIRST_PACKET_MAX_MS = 24000;
 const textEncoder = new TextEncoder();
@@ -347,14 +351,17 @@ async function deriveConfiguration(host, password, source) {
     salt: derivationSalt,
     info: textEncoder.encode(purpose + '\0' + host),
   }, masterKey, length);
-  const [proxy, carrierKey] = await Promise.all([
+  const [proxy, carrierKey, routeTag] = await Promise.all([
     derive('telegram-proxy', 128).then(async bits => {
       const key = new Uint8Array(bits);
       return { key, bridgeKey: await importMAC(key) };
     }),
     derive('carrier-signing', 256).then(importMAC),
+    derive('carrier-routes', 96).then(bits => hexString(new Uint8Array(bits))),
   ]);
-  return { secret: hexString(proxy.key), proxyKey: proxy.key, bridgeKey: proxy.bridgeKey, carrierKey };
+  const base = '/r/' + routeTag.slice(0, 6);
+  const routes = { session: base, renew: base + '/u', ws: base + '/w', proto: 's' + routeTag.slice(6, 11) + '.' };
+  return { secret: hexString(proxy.key), proxyKey: proxy.key, bridgeKey: proxy.bridgeKey, carrierKey, routes };
 }
 
 async function verifyBridge(bridgeKey, host, capability) {
@@ -527,10 +534,15 @@ function isRevoked(key) {
   return revokedSessions.has(key) || groups.get(key)?.deleted;
 }
 
-function laneBudget(group) {
+function laneBudget(group, isMedia = () => false) {
   let total = 0;
-  const canHold = size => size <= LANE_BUFFER_LIMIT - total &&
-    size <= SESSION_BUFFER_LIMIT - group.bytes && size <= INSTANCE_BUFFER_LIMIT - queuedBytes;
+  const canHold = size => {
+    const media = isMedia();
+    const sessionCap = media ? SESSION_BUFFER_LIMIT - CHAT_RESERVE_SESSION : SESSION_BUFFER_LIMIT;
+    const instanceCap = media ? INSTANCE_BUFFER_LIMIT - CHAT_RESERVE_INSTANCE : INSTANCE_BUFFER_LIMIT;
+    return size <= LANE_BUFFER_LIMIT - total &&
+      size <= sessionCap - group.bytes && size <= instanceCap - queuedBytes;
+  };
   return {
     canHold,
     hold(size) {
@@ -647,6 +659,77 @@ function recordBridgeFailure(request, host) {
 }
 
 const passwordDigest = async bytes => new Uint8Array(await subtle.digest('SHA-256', bytes));
+const stripProxyHeaders = new Set([
+  'set-cookie', 'alt-svc', 'cf-ray', 'cf-cache-status', 'report-to', 'nel', 'server', 'x-powered-by',
+]);
+const polymorphicPathPattern = /^\/r\/([0-9a-f]{6})(?:\/([uw]))?$/;
+
+function camouflageTarget(env, host) {
+  const raw = env?.CAMOUFLAGE;
+  if (typeof raw !== 'string' || !raw.startsWith('https://')) return null;
+  let target;
+  try { target = new URL(raw); } catch { return null; }
+  if (target.username || target.password || target.search || target.hash) return null;
+  const targetHost = canonicalHost(target);
+  if (!targetHost || targetHost === host ||
+      /(?:^|\.)(?:localhost|local|internal|lan|home\.arpa)$/i.test(targetHost)) return null;
+  return target;
+}
+
+async function serveCamouflage(request, env, host, fallbackStatus = 200) {
+  const method = request.method === 'HEAD' ? 'HEAD' : 'GET';
+  const url = new URL(request.url);
+  const target = camouflageTarget(env, host);
+  if (target) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
+    try {
+      const basePath = target.pathname.endsWith('/') ? target.pathname.slice(0, -1) : target.pathname;
+      const upstreamUrl = target.origin + basePath + url.pathname;
+      const headers = new Headers();
+      const accept = request.headers.get('Accept');
+      if (accept) headers.set('Accept', accept);
+      const acceptLang = request.headers.get('Accept-Language');
+      if (acceptLang) headers.set('Accept-Language', acceptLang);
+      const response = await fetch(upstreamUrl, {
+        method, headers, redirect: 'manual', signal: controller.signal,
+      });
+      const outHeaders = new Headers();
+      for (const [k, v] of response.headers) {
+        if (!stripProxyHeaders.has(k.toLowerCase())) outHeaders.set(k, v);
+      }
+      if (!outHeaders.has('X-Content-Type-Options')) outHeaders.set('X-Content-Type-Options', 'nosniff');
+      return new Response(method === 'HEAD' ? null : response.body, {
+        status: response.status, headers: outHeaders,
+      });
+    } catch {
+      // Fall through to local static camouflage.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  if (url.pathname === '/robots.txt' && !url.search) {
+    return new Response(method === 'HEAD' ? null : 'User-agent: *\nDisallow:\n', {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'public, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+  if (url.pathname === '/favicon.ico' && !url.search) {
+    return new Response(method === 'HEAD' ? null : faviconSvg(host), {
+      status: 200,
+      headers: {
+        'Content-Type': 'image/svg+xml; charset=utf-8',
+        'Cache-Control': 'public, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+  return disguiseResponse(method, host, { status: fallbackStatus });
+}
 
 async function routePortalPost(request, env, url, host) {
   const { method, headers } = request;
@@ -655,7 +738,7 @@ async function routePortalPost(request, env, url, host) {
       !lengthAllowed(headers, ADMIN_BODY_LIMIT)) return unavailable();
   if (!allowLogin(request, host)) return disguiseResponse(method, host, { errorKind: 'rate', status: 429 });
   const body = await readBoundedBody(request, ADMIN_BODY_LIMIT);
-  if (!body) return disguiseResponse(method, host, { errorKind: 'invalid', status: 401 });
+  if (!body) return disguiseResponse(method, host, { errorKind: 'invalid', status: 200 });
   const field = disguiseFieldName(host);
   const submitted = new URLSearchParams(new TextDecoder().decode(body)).getAll(field);
   if (submitted.length !== 1) return unavailable();
@@ -663,7 +746,7 @@ async function routePortalPost(request, env, url, host) {
   const value = textEncoder.encode(submitted[0]);
   if (!password || !value.length || value.length > 256 ||
       !equalBytes(await passwordDigest(value), await passwordDigest(password))) {
-    return disguiseResponse(method, host, { errorKind: 'invalid', status: 401 });
+    return disguiseResponse(method, host, { errorKind: 'invalid', status: 200 });
   }
   const cfg = await configuration(env, host, true, password).catch(() => null);
   if (!cfg) return disguiseResponse(method, host, { errorKind: 'busy', status: 503 });
@@ -677,11 +760,26 @@ async function routeRequest(request, env, dial, directTCP) {
   const { method } = request;
   const path = url.pathname;
   if (path === '/' && !url.search) {
-    if (method === 'GET' || method === 'HEAD') return disguiseResponse(method, host);
+    if (method === 'GET' || method === 'HEAD') return serveCamouflage(request, env, host);
     if (method === 'POST') return routePortalPost(request, env, url, host);
     return unavailable();
   }
-  return routeProxyRequest(request, env, url, host, dial, directTCP);
+  if ((path === '/robots.txt' || path === '/favicon.ico') && !url.search && (method === 'GET' || method === 'HEAD')) {
+    return serveCamouflage(request, env, host);
+  }
+  if (path === '/' && url.search && (method === 'GET' || method === 'HEAD')) {
+    if (method === 'GET' && /^\?bridge=([A-Za-z0-9_-]{43})$/.test(url.search)) {
+      const response = await routeProxyRequest(request, env, url, host, dial, directTCP);
+      if (response.status !== 404) return response;
+    }
+    return serveCamouflage(request, env, host);
+  }
+  const response = await routeProxyRequest(request, env, url, host, dial, directTCP);
+  if (response.status === 404 && (method === 'GET' || method === 'HEAD') && camouflageTarget(env, host) &&
+      !path.startsWith('/api/v1/') && !polymorphicPathPattern.test(path)) {
+    return serveCamouflage(request, env, host, 404);
+  }
+  return response;
 }
 
 async function routeProxyRequest(request, env, url, host, dial, directTCP) {
@@ -690,9 +788,14 @@ async function routeProxyRequest(request, env, url, host, dial, directTCP) {
   const sameOrigin = !headers.has('Origin') || isSameOrigin(headers, url.origin);
   const capability = method === 'GET' && path === '/' && /^\?bridge=([A-Za-z0-9_-]{43})$/.exec(url.search)?.[1];
   const api = !url.search && sameOrigin;
-  const session = api && path === '/api/v1/session' && (method === 'POST' || method === 'DELETE');
-  const renewal = api && path === '/api/v1/session/renew' && method === 'POST';
-  const upgrade = api && path === '/api/v1/ws' && method === 'GET' &&
+  const poly = api ? polymorphicPathPattern.exec(path) : null;
+  const isPoly = Boolean(poly);
+  const isSessionPath = path === '/api/v1/session' || (poly && !poly[2]);
+  const isRenewPath = path === '/api/v1/session/renew' || (poly && poly[2] === 'u');
+  const isWsPath = path === '/api/v1/ws' || (poly && poly[2] === 'w');
+  const session = api && isSessionPath && (method === 'POST' || method === 'DELETE' || method === 'HEAD');
+  const renewal = api && isRenewPath && method === 'POST';
+  const upgrade = api && isWsPath && method === 'GET' &&
     headers.get('Upgrade')?.toLowerCase() === 'websocket' && parseLaneProtocol(headers);
   if (renewal || (session && method === 'POST')) {
     const length = headers.get('Content-Length');
@@ -700,10 +803,10 @@ async function routeProxyRequest(request, env, url, host, dial, directTCP) {
     if (session && headers.get('Content-Type')?.trim().toLowerCase() !== 'application/octet-stream') return unavailable();
   }
   const token = (session || renewal) && !headers.has('Cookie') ? bearer(request) : null;
-  const purpose = upgrade || method === 'DELETE' ? SESSION : renewal ? RENEWAL : BOOTSTRAP;
+  const purpose = upgrade || method === 'DELETE' || method === 'HEAD' ? SESSION : renewal ? RENEWAL : BOOTSTRAP;
   const claims = decodeLiveToken(purpose, upgrade ? upgrade.token : token);
   if (!((capability && canonicalTokenPattern.test(capability)) || claims)) return unavailable();
-  if (capability && bridgeFailBlocked(request, host)) return unavailable();
+  if (bridgeFailBlocked(request, host)) return unavailable();
   const password = portalPassword(env);
   if (!password) return unavailable();
 
@@ -725,10 +828,25 @@ async function routeProxyRequest(request, env, url, host, dial, directTCP) {
       issueToken(cfg, host, BOOTSTRAP, expires, id),
       sessionTickets(cfg, host, fastExpiry, id),
     ]);
-    return bridgeResponse(host, boot, { ticket, grant, ttl: fastExpiry - now(), ka: 1 });
+    const ep = [cfg.routes.session, cfg.routes.renew, cfg.routes.ws, cfg.routes.proto];
+    return bridgeResponse(host, boot, { ticket, grant, ttl: fastExpiry - now(), ka: 1, pw: 1, kp: 1, ep });
+  }
+  if (isPoly) {
+    const expected = session ? cfg.routes.session : renewal ? cfg.routes.renew : cfg.routes.ws;
+    if (path !== expected) {
+      recordBridgeFailure(request, host);
+      return unavailable();
+    }
+  }
+  if (upgrade && !upgrade.legacy && upgrade.prefix !== cfg.routes.proto) {
+    recordBridgeFailure(request, host);
+    return unavailable();
   }
   const auth = await authenticateToken(cfg, host, purpose, claims);
-  if (!auth || now() >= auth.expires) return unavailable();
+  if (!auth || now() >= auth.expires) {
+    recordBridgeFailure(request, host);
+    return unavailable();
+  }
   if (upgrade) return upgradeLane(cfg, host, upgrade, auth, dial, directTCP);
   const deadline = view(auth.id).getUint32(0);
   const key = groupKey(host, auth.id);
@@ -737,6 +855,13 @@ async function routeProxyRequest(request, env, url, host, dial, directTCP) {
     return new Response(null, { status: 204, headers: noStore });
   }
   if (isRevoked(key)) return unavailable();
+  // A local hint only. A different isolate may already have accepted the
+  // upgrade. Do not allocate a group, extend a ticket or expose lane counts.
+  if (method === 'HEAD') {
+    if (groups.has(key)) return unavailable();
+    const idleHeader = isPoly ? 'X-Sync-Idle' : 'X-Carrier-Idle';
+    return new Response(null, { status: 204, headers: { ...noStore, [idleHeader]: '1' } });
+  }
   if (renewal) {
     if (!(await readExactBody(request, EMPTY)) || now() >= auth.expires || isRevoked(key)) return unavailable();
     const expires = Math.min(now() + TICKET_LIFETIME, auth.expires);
@@ -756,7 +881,7 @@ async function routeProxyRequest(request, env, url, host, dial, directTCP) {
   return new Response(encodeFrame(WELCOME, 0), {
     headers: {
       ...noStore, 'Content-Type': 'application/octet-stream',
-      'X-Carrier-Mode': 'websocket-lanes', 'X-Carrier-Keepalive': '1', 'X-Down-Cursor': '0',
+      'X-Carrier-Mode': 'websocket-lanes', 'X-Carrier-Keepalive': '1', 'X-Carrier-Prewarm': '1', 'X-Down-Cursor': '0',
       'X-Session-Token': ticket, 'X-Session-TTL': String(expires - issued), 'X-Session-Renewal': refresh,
     },
   });
@@ -766,37 +891,60 @@ function parseLaneProtocol(headers) {
   const version = headers.get('Sec-WebSocket-Version');
   if (version !== null && version !== '13') return null;
   const protocol = (headers.get('Sec-WebSocket-Protocol') ?? '').trim();
-  const match = /^tproxy-lane-v1\.([A-Za-z0-9_-]{43})\.([1-9][0-9]{0,7})$/.exec(protocol ?? '');
-  if (!match || Number(match[2]) > MAX_SID) return null;
-  return { protocol, token: match[1], sid: Number(match[2]) };
+  const match = /^(tproxy-lane-v1\.|s[0-9a-f]{5}\.)([A-Za-z0-9_-]{43})\.(0|[1-9][0-9]{0,7})$/.exec(protocol);
+  if (!match || Number(match[3]) > MAX_SID) return null;
+  return { protocol, prefix: match[1], legacy: match[1] === 'tproxy-lane-v1.', token: match[2], sid: Number(match[3]) };
 }
 
 function upgradeLane(cfg, host, { protocol, sid }, auth, dial, directTCP) {
   sweepSessions();
   const key = groupKey(host, auth.id);
+  const standby = sid === 0;
   let group = groups.get(key);
-  if (revokedSessions.has(key) || group?.deleted || group?.used.has(sid)) return unavailable();
+  if (revokedSessions.has(key) || group?.deleted || (!standby && group?.used.has(sid))) return unavailable();
   const atCapacity = () => (!group && groups.size >= MAX_GROUPS) || (group &&
-      (group.used.size >= 4096 || group.active >= 64 || group.bytes >= SESSION_BUFFER_LIMIT)) ||
-      activeLanes >= 128 || recordedIds >= 16384 || queuedBytes >= INSTANCE_BUFFER_LIMIT;
+      ((standby && group.standby >= 4) || (!standby && group.used.size >= 4096) ||
+        group.active >= 64 || group.bytes >= SESSION_BUFFER_LIMIT)) ||
+      activeLanes >= 128 || (!standby && recordedIds >= 16384) || queuedBytes >= INSTANCE_BUFFER_LIMIT;
   if (atCapacity()) {
     sweepSessions(true);
     group = groups.get(key);
-    if (revokedSessions.has(key) || group?.deleted || group?.used.has(sid)) return unavailable();
+    if (revokedSessions.has(key) || group?.deleted || (!standby && group?.used.has(sid))) return unavailable();
     if (atCapacity()) return overloaded();
   }
 
   const [client, server] = Object.values(new WebSocketPair());
   const fresh = !group;
-  group ??= { expires: view(auth.id).getUint32(0), active: 0, used: new Set(), bytes: 0, deleted: false };
+  group ??= { expires: view(auth.id).getUint32(0), active: 0, standby: 0, used: new Set(), bytes: 0, deleted: false };
   group.active++;
-  group.used.add(sid);
   activeLanes++;
-  recordedIds++;
-  const release = () => { group.active--; activeLanes--; };
+  let standbyHeld = standby;
+  if (standby) {
+    group.standby++;
+  } else {
+    group.used.add(sid);
+    recordedIds++;
+  }
+  const releaseStandby = () => {
+    if (!standbyHeld) return;
+    standbyHeld = false;
+    group.standby--;
+  };
+  const bind = id => {
+    if (id < 1 || id > MAX_SID || group.deleted || group.used.has(id)) return false;
+    if (group.used.size >= 4096 || recordedIds >= 16384) {
+      sweepSessions(true);
+      if (group.deleted || group.used.has(id) || group.used.size >= 4096 || recordedIds >= 16384) return false;
+    }
+    group.used.add(id);
+    recordedIds++;
+    releaseStandby();
+    return true;
+  };
+  const release = () => { releaseStandby(); group.active--; activeLanes--; };
   let lane;
   try {
-    lane = new Lane(server, sid, cfg.proxyKey, group, dial, { release, directTCP });
+    lane = new Lane(server, sid, cfg.proxyKey, group, dial, { release, directTCP, bind: standby ? bind : undefined });
     lane.attach();
     const response = new Response(null, { status: 101, webSocket: client, headers: {
       ...noStore, 'Sec-WebSocket-Protocol': protocol,
@@ -809,8 +957,10 @@ function upgradeLane(cfg, host, { protocol, sid }, auth, dial, directTCP) {
       release();
       releaseSocket(server);
     }
-    group.used.delete(sid);
-    recordedIds--;
+    if (!standby) {
+      group.used.delete(sid);
+      recordedIds--;
+    }
     return unavailable();
   }
 }
@@ -1118,6 +1268,12 @@ class UpstreamRouter {
     const alternate = this.retryAt(info, 1);
     const time = this.clock();
     const [first, second] = this.paths[dcIndex(info)];
+    // The primary lost a race and was cancelled before it could be timed.
+    // A real response on its sibling is useful for the next media stream,
+    // even before the normal history reaches its four-sample threshold.
+    if (info.media && primary <= time && !alternate && !second.failures &&
+        !first.dial.count(time) && !second.response.confident(time) &&
+        time >= second.response.updatedAt && time - second.response.updatedAt < 15000) return [1, 0];
     const selected = Math.max(primary, alternate) > time ?
       Number(primary > alternate) : this.preferences[dcIndex(info)].choose(first, second, time);
     return [selected, 1 - selected];
@@ -1149,8 +1305,8 @@ class UpstreamRouter {
         path.failures = completed - path.lastFailure <= 30000 ? path.failures + 1 : 1;
         path.lastFailure = completed;
         if (path.failures >= 2) {
-          path.cooldownLevel = Math.min(3, path.cooldownLevel + 1);
-          path.retryAt = completed + Math.min(60000, 15000 * (2 ** (path.cooldownLevel - 1)));
+          path.cooldownLevel = Math.min(2, path.cooldownLevel + 1);
+          path.retryAt = completed + Math.min(30000, 15000 * path.cooldownLevel);
         }
       }
     };
@@ -1163,8 +1319,8 @@ class UpstreamRouter {
         path.responseRetryAt = 0;
         path.cooldownLevel = 0;
       } else {
-        path.cooldownLevel = Math.min(3, path.cooldownLevel + 1);
-        path.responseRetryAt = time + Math.min(60000, 15000 * (2 ** (path.cooldownLevel - 1)));
+        path.cooldownLevel = Math.min(2, path.cooldownLevel + 1);
+        path.responseRetryAt = time + Math.min(30000, 15000 * path.cooldownLevel);
       }
     };
     record.limit = () => responseLimit(path.response, this.clock());
@@ -1173,13 +1329,26 @@ class UpstreamRouter {
 }
 
 const kwsRouter = new UpstreamRouter();
+const mediaColdUntil = new Float64Array(5);
 
-async function dialKWS(info, signal, allowHedge) {
+async function dialKWS(info, signal, allowHedge, verified) {
+  let backupDelay = 650;
+  // Media has no direct TCP race. Let only the first unmeasured download
+  // try the other official endpoint early. Concurrent siblings keep the
+  // usual delay, with the same global dial limits and per-host cooldown.
+  if (info.media === true && !signal.aborted && Number.isInteger(info.dc) && info.dc >= 1 && info.dc <= 5) {
+    const time = Date.now();
+    const index = info.dc - 1;
+    if (time >= mediaColdUntil[index] && kwsRouter.paths[dcIndex(info)].every(path => !path.dial.count(time))) {
+      mediaColdUntil[index] = time + 300000;
+      backupDelay = 120;
+    }
+  }
   try {
-    return await connectKWS(info, signal, fetch, 2200, 300, kwsRouter, allowHedge, 3400);
+    return await connectKWS(info, signal, fetch, 2800, backupDelay, kwsRouter, allowHedge, 4200, undefined, verified);
   } catch (error) {
     if (signal.aborted || error?.kind === 'obfuscation') throw error;
-    return connectKWS(info, signal, fetch, 1600, 250, undefined, undefined, 2000, zwsHosts(info));
+    return connectKWS(info, signal, fetch, 1800, 400, undefined, undefined, 2200, zwsHosts(info));
   }
 }
 
@@ -1205,6 +1374,8 @@ function closeTCP(socket) {
 }
 
 class TCPPeer {
+  closed = false;
+
   constructor(socket) {
     this.socket = socket;
     this.reader = socket.readable.getReader({ mode: 'byob' });
@@ -1215,8 +1386,10 @@ class TCPPeer {
     }
   }
 
-  read(size, previous) {
-    return this.reader.read(new Uint8Array(previous?.byteLength === size ? previous : size));
+  read(size, previous, prefix = 0) {
+    const length = size + prefix;
+    const buffer = previous?.byteLength === length ? previous : new ArrayBuffer(length);
+    return this.reader.read(new Uint8Array(buffer, prefix, size));
   }
 
   write(bytes) {
@@ -1267,6 +1440,77 @@ function createTCPEngine(open, timeout = TCP_DIAL_MS) {
 
 const tcpRoutes = Array.from({ length: 5 }, newRoute);
 
+// A successful upgrade alone does not tell us whether Telegram will answer.
+// Use a disposable transport, independent of the client's header and request.
+// One short intermediate packet, no authentication or further exchange.
+async function verifyKWS(dc, candidate, attempt, fetcher) {
+  if (parallelBackups >= MAX_PARALLEL_BACKUPS) return false;
+  parallelBackups++;
+  const { signal } = attempt;
+  let socket, detach;
+  try {
+    const host = kwsHosts({ dc, media: false })[candidate];
+    socket = await attemptKWS(host, attempt, fetcher, 750, () => {});
+    if (!socket) return false;
+    if (signal.aborted) {
+      releaseSocket(socket);
+      socket = null;
+      return false;
+    }
+    socket.binaryType = 'arraybuffer';
+    socket.accept();
+    const head = makeHead({ dc, media: false, mode: 0xee });
+    const write = await obfuscationCipher(head, EMPTY);
+    const read = await obfuscationCipher(head, EMPTY, true);
+    const wire = await write(head);
+    wire.set(head.subarray(0, 56));
+    const request = new Uint8Array(44);
+    const fields = view(request);
+    fields.setUint32(0, 40, true);
+    fields.setBigUint64(12, (BigInt(Date.now()) << 32n) / 1000n & ~3n, true);
+    fields.setUint32(20, 20, true);
+    fields.setUint32(24, 0xbe7e8ef1, true); // req_pq_multi
+    const nonce = random(16);
+    request.set(nonce, 28);
+    const packet = await write(request);
+    if (signal.aborted || socket.readyState !== 1) return false;
+    const data = await new Promise(resolve => {
+      const cancel = () => resolve(null);
+      const receive = event => resolve(binary(event.data));
+      detach = () => {
+        signal.removeEventListener('abort', cancel);
+        socket.removeEventListener('message', receive);
+        socket.removeEventListener('close', cancel);
+        socket.removeEventListener('error', cancel);
+      };
+      signal.addEventListener('abort', cancel);
+      socket.addEventListener('message', receive);
+      socket.addEventListener('close', cancel);
+      socket.addEventListener('error', cancel);
+      socket.send(wire);
+      socket.send(packet);
+    });
+    if (!(data instanceof Uint8Array) || data.length < 80 || data.length > 1024 || data.length % 4) return false;
+    const bytes = await read(data);
+    const reply = view(bytes);
+    if (signal.aborted || socket.readyState !== 1 || reply.getUint32(0, true) !== bytes.length - 4 ||
+        reply.getBigUint64(4) || !(bytes[12] & 1) || reply.getUint32(20, true) !== bytes.length - 24 ||
+        reply.getUint32(24, true) !== 0x05162463 || !nonce.every((b, i) => b === bytes[28 + i])) return false;
+    // Require a complete resPQ, including the vector of server fingerprints.
+    const size = bytes[60];
+    const vector = 60 + 4 * Math.ceil((size + 1) / 4);
+    return size > 0 && size < 254 && vector + 16 <= bytes.length &&
+      reply.getUint32(vector, true) === 0x1cb5c415 &&
+      vector + 8 + 8 * reply.getUint32(vector + 4, true) === bytes.length;
+  } catch {
+    return false;
+  } finally {
+    detach?.();
+    safeClose(socket);
+    parallelBackups--;
+  }
+}
+
 function createUpstreamDial(tcpDial, kwsDial = dialKWS, options = {}) {
   const retryAt = new Float64Array(telegramTCP.length);
   const responseRetryAt = new Float64Array(telegramTCP.length);
@@ -1278,8 +1522,11 @@ function createUpstreamDial(tcpDial, kwsDial = dialKWS, options = {}) {
   const routes = options.tcpRoutes ?? Array.from({ length: 5 }, newRoute);
   const kwsRoutes = options.kwsRoutes ?? (kwsDial === dialKWS ? kwsRouter : null);
   const coldHedgeMs = options.coldHedgeMs ?? null;
+  const firstColdHedgeMs = options.firstColdHedgeMs ?? null;
+  const coldProbedAt = new Float64Array(telegramTCP.length);
+  const nextCheck = new Float64Array(telegramTCP.length);
   const preferences = Array.from({ length: 5 }, () => new RoutePreference());
-  return async (info, signal) => {
+  return async (info, signal, group) => {
     const { dc, media } = info;
     if (!Number.isInteger(dc) || dc < 1 || dc > telegramTCP.length || typeof media !== 'boolean') {
       throw new LaneFault('obfuscation');
@@ -1288,6 +1535,8 @@ function createUpstreamDial(tcpDial, kwsDial = dialKWS, options = {}) {
     const index = dc - 1;
     if (media) return kwsDial(info, signal);
     const time = Date.now();
+    const hint = group?.verifiedKWS;
+    if (hint?.dc === dc) group.verifiedKWS = null;
     if (Math.max(retryAt[index], responseRetryAt[index]) > time) {
       return kwsDial(info, signal);
     }
@@ -1303,17 +1552,25 @@ function createUpstreamDial(tcpDial, kwsDial = dialKWS, options = {}) {
     const primary = preferKWS ? kws : route;
     const canRace = viable && route.dial.confident(time) && primary.dial.confident(time) &&
       primary.dial.delayEWMA !== null;
+    const isFirstCold = firstColdHedgeMs !== null && !route.dial.count(time) &&
+      (!coldProbedAt[index] || time - coldProbedAt[index] > 300000);
+    if (isFirstCold) coldProbedAt[index] = time;
     const delay = canRace ? Math.min(500, Math.max(120, Math.round(primary.dial.delayEWMA * 1.5 + 30))) :
-      available && !preferKWS ? coldHedgeMs : null;
-    const methods = [openTCP, (child, allowHedge) => kwsDial(info, child, allowHedge)];
+      available && !preferKWS ? (isFirstCold ? firstColdHedgeMs : coldHedgeMs) : null;
+    const verified = hint?.dc === dc && time < hint.until && hint.candidate === kwsCandidate && available;
+    if (verified) endpointIndexes[index] = (hint.endpoint + 1) % (1 + telegramTCPAlternates[index].length);
+    const methods = [openTCP, (child, allowHedge) => kwsDial(info, child, allowHedge, verified ? kwsCandidate : undefined)];
+    // Give a verified path one head start, retaining TCP on failure or a
+    // slow upgrade. No route penalty for unrelated sessions.
+    if (verified) return selectUpstream(methods.reverse(), signal, 250);
     if (preferKWS) methods.reverse();
     return selectUpstream(methods, signal, delay);
 
     async function openTCP(child) {
       const started = Date.now();
       const generation = ++generations[index];
-      const ep = endpointIndexes[index];
       const count = 1 + telegramTCPAlternates[index].length;
+      const ep = verified ? (hint.endpoint + 1) % count : endpointIndexes[index];
       const cool = (outcome, elapsed) => {
         if (generation < latestResponse[index]) return;
         latestResponse[index] = generation;
@@ -1324,8 +1581,8 @@ function createUpstreamDial(tcpDial, kwsDial = dialKWS, options = {}) {
           responseRetryAt[index] = 0;
         } else {
           endpointIndexes[index] = (ep + 1) % count;
-          failStreak[index] = Math.min(4, failStreak[index] + 1);
-          responseRetryAt[index] = completed + Math.min(120000, TCP_COOLDOWN_MS * (2 ** (failStreak[index] - 1)));
+          failStreak[index] = Math.min(2, failStreak[index] + 1);
+          responseRetryAt[index] = completed + Math.min(30000, TCP_COOLDOWN_MS * failStreak[index]);
         }
       };
       try {
@@ -1342,7 +1599,24 @@ function createUpstreamDial(tcpDial, kwsDial = dialKWS, options = {}) {
           failStreak[index] = 0;
           retryAt[index] = 0;
         }
-        peerFeedback.set(peer, { report: cool, limit: () => responseLimit(route.response, Date.now()) });
+        // A slow dial, an unhealthy route or no eligible fallback rules out
+        // an early exit from a silent connectivity check.
+        const fastCheck = available && !preferKWS && !verified && elapsed >= 0 && elapsed <= 250 &&
+          route.dial.successEWMA >= 0.95 && (!route.response.count(completed) ||
+            (route.response.successEWMA >= 0.95 && route.response.delayEWMA <= 400));
+        const feedback = { report: cool, limit: () => responseLimit(route.response, Date.now()), fastCheck };
+        if (fastCheck && options.checkFetch) feedback.verify = async attempt => {
+          const now = Date.now();
+          const eligible = () => generation === generations[index] &&
+            (!kwsRoutes || kwsRoutes.canHedge(info, kwsCandidate));
+          if (nextCheck[index] > now || !eligible()) return null;
+          nextCheck[index] = now + TCP_COOLDOWN_MS;
+          if (await verifyKWS(dc, kwsCandidate, attempt, options.checkFetch)) {
+            return () => eligible() ? { dc, candidate: kwsCandidate, endpoint: ep, until: Date.now() + 2000 } : null;
+          }
+          return null;
+        };
+        peerFeedback.set(peer, feedback);
         return peer;
       } catch (error) {
         if (child.aborted || error?.kind === 'upstream-dial-limit') throw error;
@@ -1352,8 +1626,8 @@ function createUpstreamDial(tcpDial, kwsDial = dialKWS, options = {}) {
           latestDial[index] = generation;
           route.dial.record(timeout ? 'timeout' : 'failed', completed - started, completed);
           endpointIndexes[index] = (ep + 1) % count;
-          failStreak[index] = Math.min(4, failStreak[index] + 1);
-          retryAt[index] = completed + Math.min(120000, TCP_COOLDOWN_MS * (2 ** (failStreak[index] - 1)));
+          failStreak[index] = Math.min(2, failStreak[index] + 1);
+          retryAt[index] = completed + Math.min(30000, TCP_COOLDOWN_MS * failStreak[index]);
         }
         throw error;
       }
@@ -1431,17 +1705,19 @@ function selectUpstream(methods, signal, delay) {
   });
 }
 
-const dialUpstream = createUpstreamDial(createTCPEngine(connect), dialKWS, { tcpRoutes, coldHedgeMs: 150 });
+const dialUpstream = createUpstreamDial(createTCPEngine(connect), dialKWS, {
+  tcpRoutes, coldHedgeMs: 400, firstColdHedgeMs: 50, checkFetch: (...args) => fetch(...args),
+});
 
 async function attemptKWS(host, attempt, fetcher, timeout, record) {
   const signal = attempt.signal;
   if (signal.aborted) return null;
   try { startDial(); }
   catch { return null; }
-  let wake;
-  const stopped = new Promise(resolve => { wake = () => resolve(null); });
+  let wake, timer;
+  const stopped = new Promise(resolve => { wake = () => { clearTimeout(timer); resolve(null); }; });
   signal.addEventListener('abort', wake, { once: true });
-  const timer = setTimeout(() => {
+  timer = setTimeout(() => {
     record('timeout');
     attempt.abort();
   }, timeout);
@@ -1477,17 +1753,17 @@ async function attemptKWS(host, attempt, fetcher, timeout, record) {
   }
 }
 
-async function connectKWS(info, signal, fetcher = fetch, timeout = 3000, backupDelay = 900, router, allowHedge, totalMs = Infinity, customHosts) {
+async function connectKWS(info, signal, fetcher = fetch, timeout = 3000, backupDelay = 900, router, allowHedge, totalMs = Infinity, customHosts, verified) {
   if (!Number.isInteger(info.dc) || info.dc < 1 || info.dc > 5 || typeof info.media !== 'boolean') {
     throw new LaneFault('obfuscation');
   }
   if (signal.aborted) throw new LaneFault('kws-connect');
 
   const hosts = customHosts ?? kwsHosts(info);
-  const order = router?.plan(info) ?? [0, 1];
+  const order = verified === undefined ? router?.plan(info) ?? [0, 1] : [verified, 1 - verified];
   const primaryDial = router?.path(info, order[0]).dial;
-  const effectiveBackupDelay = primaryDial && primaryDial.confident(router.clock()) && primaryDial.delayEWMA !== null
-    ? Math.min(backupDelay, Math.max(150, Math.round(primaryDial.delayEWMA * 2.2 + 70)))
+  const effectiveBackupDelay = primaryDial && primaryDial.count(router.clock()) >= 2 && primaryDial.delayEWMA !== null
+    ? Math.min(backupDelay, Math.max(350, Math.round(primaryDial.delayEWMA * 2.2 + 100)))
     : backupDelay;
   const attempts = [];
   const started = Date.now();
@@ -1593,6 +1869,22 @@ function congested(socket, length) {
   return (nativeBufferedAmount(socket) ?? 0) > SOCKET_BUFFER - Math.min(length, SOCKET_BUFFER);
 }
 
+// Telegram Desktop checks connectivity with one plain req_pq. Only inspect
+// its envelope and constructor, never the nonce or authenticated content.
+// req_pq_multi (key creation) is deliberately excluded.
+function isConnectionCheck(bytes, mode) {
+  // 20-byte envelope, 20-byte body, up to 63 extra words, transport padding.
+  const start = mode === 0xef ? 1 : 4;
+  if (bytes.length < start + 40 || bytes.length > start + 40 + 63 * 4 + 15 ||
+      (start === 1 && (bytes[0] & 127) === 127)) return false;
+  const header = view(bytes);
+  if (header.getUint32(start) || header.getUint32(start + 4) || (bytes[start + 8] & 3)) return false;
+  const length = header.getUint32(start + 16, true);
+  const padding = bytes.length - start - 20 - length;
+  return length >= 20 && length <= 272 && !(length & 3) && padding >= 0 &&
+    padding <= (mode === 0xdd ? 15 : 0) && header.getUint32(start + 20, true) === 0x60469778;
+}
+
 class Lane {
   phase = 'waiting';
   up = new Queue();
@@ -1608,11 +1900,16 @@ class Lane {
   packets = null;
   upBusy = false;
   downBusy = false;
-  downIdle = null;
-  downDone = null;
   creditWake = null;
+  isMedia = false;
+  clientDrains = null;
+  clientRead = null;
+  peerWrite = null;
+  cancelWrite = null;
   openTimer = null;
   responseTimer = null;
+  checkOnly = false;
+  verification = null;
   firstDispatch = false;
   firstSentAt = null;
   responseAt = null;
@@ -1632,8 +1929,9 @@ class Lane {
     this.group = group;
     this.dial = dial;
     this.directTCP = options.directTCP === true;
-    this.budget = laneBudget(group);
+    this.budget = laneBudget(group, () => this.isMedia);
     this.release = options.release ?? (() => { group.active--; });
+    this.bind = options.bind ?? null;
     this.openMs = options.openMs ?? 12000;
     this.responseMs = options.responseMs;
     this.stallMs = options.stallMs ?? 30000;
@@ -1697,15 +1995,21 @@ class Lane {
       this.assertLive();
       visitFrames(value, (type, id, bytes, start, end) => {
         if (this.ended) return;
-        if (id !== this.sid) throw new LaneFault('frame');
+        if (this.sid && id !== this.sid) throw new LaneFault('frame');
         const length = end - start;
         if (type === OPEN && !length && this.phase === 'waiting') {
+          if (!this.sid) {
+            if (!this.bind?.(id)) throw new LaneFault('frame');
+            this.sid = id;
+            this.bind = null;
+          }
           this.phase = 'header';
         } else if (this.phase === 'waiting') {
           throw new LaneFault('frame');
         } else if (type === DATA && length) {
           if (this.peerEnded) return;
           if (length > this.receiving || this.upItems >= 1024) throw new LaneFault('queue');
+          if (this.checkOnly) this.cancelCheck();
           const first = !retention;
           this.budget.hold(256 + (first ? bytes.length : 0));
           retention ??= { size: bytes.length, refs: 0 };
@@ -1724,9 +2028,10 @@ class Lane {
               if (queued !== undefined && queued <= threshold) wake();
             }
           }
-        } else if (type === PING && !length) {
-          if (this.socket.readyState === 1 && !congested(this.socket, 8)) {
-            this.writeNative(this.socket, encodeFrame(PONG, this.sid));
+        } else if (type === PING && length <= 128) {
+          const pad = length ? random(1 + (random(1)[0] & 63)) : EMPTY;
+          if (this.socket.readyState === 1 && !congested(this.socket, 8 + pad.length)) {
+            this.writeNative(this.socket, encodeFrame(PONG, this.sid, pad));
           }
         } else if (type === CLOSE && !length) {
           this.stop('normal', false);
@@ -1780,11 +2085,14 @@ class Lane {
     void downPromise.catch(() => {});
     const clientRead = await obfuscationCipher(header, this.secret);
     const info = readHead(await clientRead(header));
+    this.isMedia = info.media;
     this.assertLive();
     const downMaterial = await downPromise;
     this.assertLive();
     const head = makeHead(info, downMaterial);
-    const dialing = Promise.resolve(this.dial(info, this.controller.signal));
+    const dialing = Promise.resolve(this.group.verifiedKWS
+      ? this.dial(info, this.controller.signal, this.group)
+      : this.dial(info, this.controller.signal));
     let peer, prepared;
     const prepare = obfuscationCipher(head, EMPTY).then(async peerWrite => {
       const wire = await peerWrite(head);
@@ -1869,9 +2177,13 @@ class Lane {
         while (size > TCP_INITIAL_READ && !this.budget.canHold(size + TCP_READ_HEADROOM)) {
           size = Math.max(TCP_INITIAL_READ, Math.floor(size / 2));
         }
-        this.budget.hold(size);
+        // Leave room for the frame headers in the private read buffer.
+        const headers = 8 * Math.ceil(size / DOWN_FRAME);
+        const prefix = peer instanceof TCPPeer && this.budget.canHold(size + headers) ? headers : 0;
+        const allocation = size + prefix;
+        this.budget.hold(allocation);
         try {
-          const { done, value } = await peer.read(size, previous);
+          const { done, value } = await peer.read(size, previous, prefix);
           this.assertLive();
           if (done) {
             this.stop('tcp-close');
@@ -1881,21 +2193,51 @@ class Lane {
           if (size === readSize) {
             if (value.byteLength === size) readSize = Math.min(CRYPT_CHUNK, Math.max(DOWN_FRAME, size * 2));
             else if (value.byteLength < TCP_INITIAL_READ) readSize = TCP_INITIAL_READ;
-            else if (size > DOWN_FRAME) readSize = size / 2;
+            else if (size > DOWN_FRAME && value.byteLength < size / 2) readSize = size / 2;
           }
-          // The BYOB allocation stays charged until the downlink finishes
-          // with the view. Charge only any extra backing bytes in the queue.
-          await this.enqueueDown(value, size);
+          const length = value.byteLength;
+          const queued = prefix ? nativeBufferedAmount(this.socket) : null;
+          const overhead = 8 * Math.ceil(length / DOWN_FRAME);
+          if (prefix && length && value.byteOffset === prefix && value.buffer.byteLength === allocation &&
+              length <= this.sending && (queued ?? 0) + length + overhead <= SOCKET_BUFFER &&
+              this.budget.canHold(length + overhead)) {
+            this.assertSocket(this.socket);
+            const message = this.frameTCPRead(value, overhead);
+            this.noteResponse();
+            this.sending -= length;
+            this.writeNative(this.socket, message, queued ?? null);
+            this.firstForwarded = true;
+            // Let ready credit and sibling stream continuations run before
+            // issuing the next read. No timer or wait for more network data.
+            await Promise.resolve();
+          } else {
+            await this.enqueueDown(value, allocation);
+          }
           // The sequential BYOB reader owns the buffer again only after down drains.
-          previous = !this.downBusy && !this.down.length && readSize === size && value.byteOffset === 0 ?
+          previous = !this.downBusy && !this.down.length && readSize === size && value.byteOffset === prefix ?
             value.buffer : undefined;
         } finally {
-          this.budget.release(size);
+          this.budget.release(allocation);
         }
       }
     } catch (error) {
       this.fault(error instanceof LaneFault ? error : new LaneFault('tcp-read'));
     }
+  }
+
+  // Right-align the message against the end of the actual read, not the
+  // allocation. Moving frames toward lower offsets keeps all unread bytes
+  // intact. The last frame (often the only one) is already in position.
+  frameTCPRead(value, overhead) {
+    const bytes = new Uint8Array(value.buffer, value.byteOffset - overhead, value.length + overhead);
+    const header = view(bytes);
+    for (let src = overhead, dst = 0; src < bytes.length; src += DOWN_FRAME, dst += DOWN_FRAME + 8) {
+      const size = Math.min(DOWN_FRAME, bytes.length - src);
+      header.setUint32(dst, DATA * 0x1000000 + this.sid);
+      header.setUint32(dst + 4, size);
+      if (src > dst + 8) bytes.copyWithin(dst + 8, src, src + size);
+    }
+    return bytes;
   }
 
   async feed(raw) {
@@ -1958,6 +2300,12 @@ class Lane {
         ends?.push(offset - start);
       }
       const whole = start === 0 && offset === bytes.length;
+      // The browser may not start its second upgrade until the first
+      // socket has uploaded. Check spare availability at expiry only.
+      if (!this.firstDispatch && this.directTCP && whole && packets === 1 && !this.up.length &&
+          this.responseMs === undefined && peerFeedback.get(this.peer)?.fastCheck) {
+        this.checkOnly = isConnectionCheck(bytes, assembly.mode);
+      }
       await this.sendPackets(whole ? bytes : bytes.subarray(start, offset), ends, whole);
       if (ends) ends.length = 0;
     }
@@ -2027,10 +2375,75 @@ class Lane {
     this.firstSentAt = Date.now();
     this.responseMs ??= peerFeedback.get(this.peer)?.limit() ?? FIRST_RESPONSE_MS;
     if (this.responseAt !== null) this.finishResponse('success');
-    else this.responseTimer = setTimeout(() => this.stop('first-response-timeout'), this.responseMs);
+    else if (this.checkOnly) {
+      const verify = peerFeedback.get(this.peer)?.verify;
+      if (verify) this.scheduleVerification(verify);
+      this.responseTimer = setTimeout(() => {
+        // A second DATA or a consumed standby removes the fast path. Keep
+        // the original deadline, measured from the completed first write.
+        if (this.checkOnly && this.group.standby > 0) this.stop('first-response-timeout');
+        else {
+          const remaining = this.firstSentAt + this.responseMs - Date.now();
+          this.responseTimer = setTimeout(() => this.stop('first-response-timeout'), Math.max(0, remaining));
+        }
+      }, STANDBY_CHECK_MS);
+    } else this.responseTimer = setTimeout(() => this.stop('first-response-timeout'), this.responseMs);
+  }
+
+  scheduleVerification(verify) {
+    // Keep the original deadline running independently. A slow, unavailable
+    // or malformed alternate must never take away a working TCP response.
+    const eligible = () => this.checkOnly && !this.ended && this.group.standby > 0 &&
+      !this.group.deleted && Date.now() < this.expiresAt && this.socket.readyState === 1 &&
+      !nativeBufferedAmount(this.socket) && !this.downBusy && !this.upBusy;
+    const check = this.verification = { controller: new AbortController(), timer: null, maxTimer: null };
+    check.timer = setTimeout(() => {
+      if (!eligible()) return;
+      let verified, graceDone = false;
+      const tryCutover = () => {
+        if (!graceDone || !verified || !eligible()) return;
+        clearTimeout(check.timer);
+        clearTimeout(check.maxTimer);
+        check.timer = check.maxTimer = null;
+        check.controller.abort();
+        const hint = verified();
+        if (!hint) return;
+        this.group.verifiedKWS = hint;
+        this.stop('verified-alternate');
+      };
+      const remaining = this.firstSentAt + VERIFIED_CHECK_MS - Date.now();
+      if (remaining <= 0) return;
+      const maxRemaining = this.firstSentAt + VERIFIED_CHECK_MAX_MS - Date.now();
+      if (maxRemaining <= 0) return;
+      check.timer = setTimeout(() => {
+        check.timer = null;
+        graceDone = true;
+        tryCutover();
+      }, remaining);
+      check.maxTimer = setTimeout(() => {
+        check.maxTimer = null;
+        check.controller.abort();
+        if (this.verification === check) this.verification = null;
+      }, maxRemaining);
+      void verify(check.controller).then(result => {
+        verified = result;
+        if (graceDone) tryCutover();
+      }, () => {});
+    }, VERIFY_AFTER_MS);
+  }
+
+  cancelCheck() {
+    this.checkOnly = false;
+    if (this.verification) {
+      clearTimeout(this.verification.timer);
+      clearTimeout(this.verification.maxTimer);
+      this.verification.controller.abort();
+      this.verification = null;
+    }
   }
 
   finishResponse(outcome) {
+    this.cancelCheck();
     clearTimeout(this.responseTimer);
     this.responseTimer = null;
     const elapsed = outcome === 'success' ? Math.max(0, this.responseAt - this.firstSentAt) : null;
@@ -2103,6 +2516,13 @@ class Lane {
     }
   }
 
+  noteResponse() {
+    if (this.firstDispatch && this.responseAt === null) {
+      this.responseAt = Date.now();
+      if (this.firstSentAt !== null) this.finishResponse('success');
+    }
+  }
+
   enqueueDown(value, reserved = 0) {
     if (this.ended || this.peerEnded) return;
     try {
@@ -2112,12 +2532,11 @@ class Lane {
       if (data.length + this.down.bytes > MAX_PACKET + WINDOW || this.down.length >= 512) throw new LaneFault('queue');
       const charge = 256 + (reserved ? Math.max(0, data.buffer.byteLength - reserved) : data.length);
       this.budget.hold(charge);
-      if (this.firstDispatch && this.responseAt === null) {
-        this.responseAt = Date.now();
-        if (this.firstSentAt !== null) this.finishResponse('success');
-      }
+      this.noteResponse();
       this.down.add({ data, charge });
-      return this.downBusy ? this.downIdle : this.pumpDown();
+      // Only the sequential TCP reader awaits a drain. WebSocket messages
+      // arriving while the pump is running simply join its queue.
+      if (!this.downBusy) return this.pumpDown();
     } catch (error) {
       this.fault(error);
     }
@@ -2165,40 +2584,68 @@ class Lane {
     }
   }
 
+  // While the first write is in flight more media may already be queued.
+  // Frame those bytes directly into one socket message. Never wait to fill
+  // a batch, and leave a partial window to the normal streaming path.
+  sendReadyDown() {
+    const queue = this.down;
+    const first = queue.items[queue.head].data.length;
+    const cap = Math.min(BULK_PACK, this.sending);
+    if (first >= cap) return 0;
+    const length = queue.prefixBytes(cap);
+    if (length <= first) return 0;
+    const framed = length + 8 * Math.ceil(length / DOWN_FRAME);
+    const queued = nativeBufferedAmount(this.socket) ?? null;
+    if ((queued ?? 0) + framed > SOCKET_BUFFER || !this.budget.canHold(2 * framed + 128)) return 0;
+    this.assertSocket(this.socket);
+    this.budget.hold(framed + 128);
+    try {
+      const bytes = new Uint8Array(framed);
+      const header = view(bytes);
+      let pos = 0, remaining = length, space = 0;
+      while (remaining) {
+        const item = queue.take();
+        const data = item.data;
+        try {
+          for (let start = 0; start < data.length;) {
+            if (!space) {
+              space = Math.min(remaining, DOWN_FRAME);
+              header.setUint32(pos, DATA * 0x1000000 + this.sid);
+              header.setUint32(pos + 4, space);
+              pos += 8;
+            }
+            const size = Math.min(space, data.length - start);
+            bytes.set(size === data.length ? data : data.subarray(start, start + size), pos);
+            pos += size;
+            start += size;
+            remaining -= size;
+            space -= size;
+          }
+        } finally { this.releaseDown(item); }
+      }
+      this.sending -= length;
+      this.writeNative(this.socket, bytes, queued);
+      this.firstForwarded = true;
+      return length;
+    } finally { this.budget.release(framed + 128); }
+  }
+
   async pumpDown() {
     this.downBusy = true;
-    this.downIdle = new Promise(resolve => { this.downDone = resolve; });
     let processedBytes = 0;
     try {
       while (!this.ended && this.down.length) {
-        let item = this.down.take();
-        let bytes = item.data, copy = 0;
-        let length = bytes.length;
-        if (this.down.length && this.sending > length) {
-          // Coalesce only data already waiting, never delay the first bytes.
-          const cap = length >= 16 * KiB && length < DOWN_FRAME ? DOWN_FRAME : packLimit(length);
-          const ready = this.down.prefixBytes(Math.min(this.sending, cap) - length);
-          const batch = length + ready;
-          // Allow for the copy and framed socket write. No crypto transcoding needed.
-          if (ready && this.budget.canHold(2 * batch + 128 + 8 * Math.ceil(batch / DOWN_FRAME))) length = batch;
-        }
-        try {
-          if (length !== bytes.length) {
-            this.budget.hold(length);
-            copy = length;
-            const packed = new Uint8Array(length);
-            packed.set(bytes);
-            let offset = bytes.length;
-            this.releaseDown(item);
-            item = null;
-            while (offset < length) {
-              const next = this.down.take();
-              packed.set(next.data, offset);
-              offset += next.data.length;
-              this.releaseDown(next);
-            }
-            bytes = packed;
+        if (this.down.length > 1) {
+          const sent = this.sendReadyDown();
+          if (sent) {
+            processedBytes = 0;
+            await Promise.resolve();
+            continue;
           }
+        }
+        const item = this.down.take();
+        const bytes = item.data, length = bytes.length;
+        try {
           for (let offset = 0; offset < length;) {
             if (!this.sending) await this.waitForCredit();
             let size = Math.min(this.sending, CRYPT_CHUNK, length - offset);
@@ -2230,17 +2677,13 @@ class Lane {
             }
           }
         } finally {
-          if (item) this.releaseDown(item);
-          if (copy) this.budget.release(copy);
+          this.releaseDown(item);
         }
       }
     } catch (error) {
       this.fault(error);
     } finally {
       this.downBusy = false;
-      const done = this.downDone;
-      this.downDone = this.downIdle = null;
-      done?.();
       if (this.peerEnded) this.stop('kws-close');
     }
   }
@@ -2313,6 +2756,7 @@ class Lane {
   stop(kind, notify = true) {
     if (this.ended) return;
     this.phase = 'closed';
+    this.cancelCheck();
     if (this.responseTimer !== null) {
       if (kind === 'first-response-timeout') this.finishResponse('timeout');
       else if (['tcp-close', 'tcp-read', 'tcp-write', 'tcp-write-timeout', 'kws-close', 'kws-socket', 'kws-frame'].includes(kind)) {
@@ -2341,6 +2785,8 @@ class Lane {
     this.down.clear(item => this.releaseDown(item));
     this.packets?.clear();
     this.packets = this.head = null;
+    this.clientDrains?.clear();
+    this.clientDrains = null;
     this.clientRead = this.peerWrite = null;
     const { socket, peer } = this;
     this.peer = null;
@@ -2357,7 +2803,7 @@ class Lane {
     const parentInvalid = kind === 'session-expired' || kind === 'revoked';
     // These close codes carry parent or policy status. A preceding lane CLOSE
     // would make the Bridge detach before it receives the WebSocket close.
-    if (notify && !parentInvalid && kind !== 'frame' && socket.readyState === 1 && !congested(socket, 8)) {
+    if (notify && !parentInvalid && kind !== 'frame' && this.sid && socket.readyState === 1 && !congested(socket, 8)) {
       try { socket.send(encodeFrame(CLOSE, this.sid)); } catch {}
     }
     safeClose(socket, parentInvalid ? SESSION_EXPIRED_CLOSE : kind === 'frame' ? 1008 : kind === 'queue' ? 1013 : 1000);
@@ -2368,7 +2814,31 @@ class Lane {
 
 function runBridge(origin, fast, bootstrap) {
   'use strict';
-  const WS = origin.replace(/^https:/, 'wss:') + '/api/v1/ws';
+  const legacyEp = ['/api/v1/session', '/api/v1/session/renew', '/api/v1/ws', 'tproxy-lane-v1.'];
+  const validEp = fast && Array.isArray(fast.ep) && fast.ep.length === 4 &&
+    fast.ep.every(part => typeof part === 'string' && part.length > 0 && part.length <= 64);
+  let customEp = Boolean(validEp);
+  let sessionPath = validEp ? fast.ep[0] : legacyEp[0];
+  let renewPath = validEp ? fast.ep[1] : legacyEp[1];
+  let wsPath = validEp ? fast.ep[2] : legacyEp[2];
+  let protoPrefix = validEp ? fast.ep[3] : legacyEp[3];
+  let padPing = Boolean(fast && fast.kp === 1);
+  let epFallbackUsed = false;
+  function wsUrl() {
+    return origin.replace(/^https:/, 'wss:') + wsPath;
+  }
+  function fallbackLegacyEp() {
+    if (!customEp || epFallbackUsed) return false;
+    epFallbackUsed = true;
+    customEp = false;
+    padPing = false;
+    sessionPath = legacyEp[0];
+    renewPath = legacyEp[1];
+    wsPath = legacyEp[2];
+    protoPrefix = legacyEp[3];
+    while (standbyPool.length) discardStandby(standbyPool[0]);
+    return true;
+  }
   const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
   const lanes = new Map(), used = new Set();
   const lifetime = new AbortController();
@@ -2377,21 +2847,44 @@ function runBridge(origin, fast, bootstrap) {
   const socketBufferLimit = 2 * 1024 * 1024;
   const startMs = 20000, firstUploadMs = 7500;
   function startupUpgradeMs(retries) {
-    return retries === 0 ? 3500 : retries === 1 ? 5500 : 8000;
+    return retries === 0 ? 6500 : retries === 1 ? 7500 : 8500;
   }
   // Include TCP fallback + KWS dialing + the maximum learned response window.
   // Worker-side failures still close ordinary silent upstreams after 5 seconds.
   const firstDataMs = 18000;
   const firstUploadExtensionMs = 24000;
   const HEARTBEAT_MS = 45000;
+  const HEARTBEAT_JITTER_MS = 14000;
   const PONG_TIMEOUT_MS = 8000;
+  const WAKE_TIMEOUT_MS = 8000;
+  const TX_ACK_MS = 4500;
+  const TX_PROBE_TIMEOUT_MS = 4000;
+  const VISIBILITY_PROBE_MS = 8000;
+  const HIDDEN_HEARTBEAT_MS = 55000;
+  const HIDDEN_JITTER_MS = 16000;
+  const STANDBY_POOL_TARGET = 2;
+  const STANDBY_MAX_CREATED = 3;
+  const STANDBY_IDLE_MS = 10000;
+  const ACTIVE_WARM_COOLDOWN_MS = 8000;
+  const ACTIVE_WARM_LIMIT = 24;
   const hashMatch = /^#android=([A-Za-z0-9_-]{43})$/.exec(location.hash);
   const fragment = hashMatch ? hashMatch[1] : undefined;
   try { history.replaceState(null, '', location.pathname); } catch (_e) {}
+  // The inline invocation contains the bootstrap and short-lived tickets.
+  // After argument evaluation they need not remain in a DOM snapshot.
+  try {
+    if (typeof document !== 'undefined' && document.currentScript) document.currentScript.remove();
+  } catch (_e) {}
   let port, started = false, ready = false, delivered = false, closed = false, failing = false, status;
   let startupDeadline = 0, startupTimer, initTimer = 0, onDomReady = null;
+  let earlyRetryUsed = false, hintUsed = false, recoveryUsed = false, recoveryTimer = 0;
   let keepalive = Boolean(fast && fast.ka === 1);
+  let prewarm = Boolean(fast && fast.pw === 1);
+  let standbyCreated = 0, activeStandbyCount = 0, lastActiveWarm = -Infinity;
+  const standbyPool = [];
+  let switchTimer = 0, switchAt = -Infinity, lastReplacement = -Infinity, lastCascadeAt = -Infinity;
   let lastActiveWall = Date.now();
+  let network, networkType;
   let ticket = '', grant = '', until = 0, wallUntil = 0, renewal;
   let renewalNotBefore = 0;
   let pendingBytes = 0, pendingItems = 0, bufferedUpperBound = 0;
@@ -2444,74 +2937,402 @@ function runBridge(origin, fast, bootstrap) {
     }
   }
 
+  function heartbeatInterval(hidden) {
+    const base = hidden ? HIDDEN_HEARTBEAT_MS : HEARTBEAT_MS;
+    const spread = hidden ? HIDDEN_JITTER_MS : HEARTBEAT_JITTER_MS;
+    return base + Math.round((Math.random() - 0.5) * spread);
+  }
+
+  function makePingFrame(id) {
+    let padLen = 0;
+    if (padPing && typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      padLen = 1 + Math.floor(Math.random() * 64);
+    }
+    const ping = new ArrayBuffer(8 + padLen);
+    const dv = new DataView(ping);
+    dv.setUint32(0, 5 * 0x1000000 + id);
+    if (padLen) {
+      dv.setUint32(4, padLen);
+      crypto.getRandomValues(new Uint8Array(ping, 8, padLen));
+    }
+    return ping;
+  }
+
   function clearHeartbeat(lane) {
     clearTimeout(lane.hbTimer);
     clearTimeout(lane.pongTimer);
+    clearTimeout(lane.txAckTimer);
+    clearTimeout(lane.probeRetry);
+    clearTimeout(lane.switchCheck);
+    lane.probeRetry = lane.switchCheck = 0;
     lane.hbTimer = 0;
     lane.pongTimer = 0;
+    lane.txAckTimer = 0;
+    lane.pongMisses = 0;
+    lane.pongAllowRetry = false;
   }
 
   function scheduleHeartbeat(lane) {
     if (!keepalive || closed || lane.done || !lane.opened || !lane.received) return;
-    if (typeof document !== 'undefined' && document.hidden) return;
-    clearTimeout(lane.hbTimer);
+    const hidden = typeof document !== 'undefined' && document.hidden;
     lane.hbScheduledAt = Date.now();
-    lane.hbTimer = setTimeout(() => {
+    // A busy download generates both DATA and CREDIT. Keep one wake-up
+    // and move the idle deadline, instead of replacing a timer per frame.
+    if (lane.hbTimer && lane.hbMode === hidden) {
+      lane.hbRefresh = performance.now();
+      return;
+    }
+    clearTimeout(lane.hbTimer);
+    const interval = heartbeatInterval(hidden);
+    lane.hbMode = hidden;
+    lane.hbInterval = interval;
+    lane.hbRefresh = undefined;
+    const wake = () => {
+      if (lane.hbRefresh !== undefined) {
+        const elapsed = Math.max(performance.now() - lane.hbRefresh, Date.now() - lane.hbScheduledAt);
+        lane.hbRefresh = undefined;
+        if (elapsed < lane.hbInterval) {
+          lane.hbTimer = setTimeout(wake, Math.ceil(lane.hbInterval - Math.max(0, elapsed)));
+          return;
+        }
+      }
       lane.hbTimer = 0;
       sendPing(lane, false);
-    }, HEARTBEAT_MS);
+    };
+    lane.hbTimer = setTimeout(wake, interval);
   }
 
-  function sendPing(lane, forceCheck) {
+  function waitForPong(lane, timeout, allowRetry) {
+    const deadline = performance.now() + timeout;
+    if (lane.pongTimer && lane.pongDeadline <= deadline) {
+      if (!allowRetry) lane.pongAllowRetry = false;
+      return;
+    }
+    clearTimeout(lane.pongTimer);
+    lane.pongDeadline = deadline;
+    lane.pongAllowRetry = Boolean(allowRetry);
+    lane.pongTimer = setTimeout(() => {
+      lane.pongTimer = 0;
+      if (lane.pongAllowRetry && !lane.pongMisses) {
+        const ws = lane.socket;
+        if (!closed && !lane.done && lane.opened && ws && ws.readyState === WebSocket.OPEN) {
+          if (socketBuffer(ws) > 0) {
+            lane.pongMisses = 0;
+            scheduleHeartbeat(lane);
+            return;
+          }
+          lane.pongMisses = 1;
+          try { ws.send(makePingFrame(lane.id)); } catch (_e) { laneFailed(lane); return; }
+          waitForPong(lane, PONG_TIMEOUT_MS, false);
+          return;
+        }
+      }
+      const wasEstablished = Boolean(lane.received);
+      laneFailed(lane);
+      if (wasEstablished) cascadeSilentFailure();
+    }, timeout);
+  }
+
+  function cascadeSilentFailure() {
+    if (!keepalive || closed || !lanes.size) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const now = performance.now();
+    if (now - switchAt < 4000 || now - lastCascadeAt < 4000) return;
+    lastCascadeAt = now;
+    const nowWall = Date.now();
+    for (const other of lanes.values()) {
+      if (other.done || !other.opened || !other.received || other.pongTimer) continue;
+      if (!other.lastRxWall || nowWall - other.lastRxWall > 4000) {
+        sendPing(other, true, false, TX_PROBE_TIMEOUT_MS);
+      }
+    }
+    if (prewarm && ready && !standbyPool.length && now - switchAt >= STANDBY_IDLE_MS) {
+      const auth = standbyTicket();
+      if (auth) addStandby(auth, 2);
+    }
+  }
+
+  function armTxWatchdog(lane) {
+    if (!keepalive || closed || lane.done || !lane.opened || !lane.received || lane.txAckTimer || lane.pongTimer) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    lane.txAckTimer = setTimeout(() => {
+      lane.txAckTimer = 0;
+      const ws = lane.socket;
+      if (!keepalive || closed || lane.done || !lane.opened || !ws || ws.readyState !== WebSocket.OPEN || lane.pongTimer) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      // Keep waiting while outbound bytes are still draining inside the browser buffer.
+      if (socketBuffer(ws) > 0) {
+        armTxWatchdog(lane);
+        return;
+      }
+      sendPing(lane, true, false, TX_PROBE_TIMEOUT_MS);
+    }, TX_ACK_MS);
+  }
+
+  function sendPing(lane, forceCheck, changedNetwork = false, customTimeout) {
     const ws = lane.socket;
-    if (!keepalive || closed || lane.done || !lane.opened || !lane.received || !ws || ws.readyState !== WebSocket.OPEN) return;
-    if (lane.pongTimer) return;
+    if (!keepalive || closed || lane.done || !lane.opened || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!lane.received && !(changedNetwork && prewarm && lane.firstReplyCeiling)) return;
+    const hidden = typeof document !== 'undefined' && document.hidden;
+    const timeout = customTimeout !== undefined ? customTimeout : (forceCheck ? WAKE_TIMEOUT_MS : PONG_TIMEOUT_MS);
+    if (lane.pongTimer) {
+      if (forceCheck || changedNetwork) waitForPong(lane, timeout, false);
+      return;
+    }
     if (socketBuffer(ws) > 0) {
+      // The final DATA may still be in the browser's native send queue.
+      // Recheck once, but never challenge a congested upload.
+      if (changedNetwork && prewarm && !lane.probeRetry) {
+        lane.probeRetry = setTimeout(() => {
+          lane.probeRetry = 0;
+          if (!socketBuffer(ws)) sendPing(lane, true, true);
+        }, 150);
+      }
       scheduleHeartbeat(lane);
       return;
     }
-    const slept = !forceCheck && Boolean(lane.hbScheduledAt && Date.now() - lane.hbScheduledAt >= HEARTBEAT_MS + 15000);
-    const ping = new ArrayBuffer(8);
-    new DataView(ping).setUint32(0, 5 * 0x1000000 + lane.id);
-    try { ws.send(ping); } catch (_e) { laneFailed(lane); return; }
+    try { ws.send(makePingFrame(lane.id)); } catch (_e) { laneFailed(lane); return; }
+    if (hidden && !forceCheck) {
+      // Passive keepalive resets Cloudflare's 100s idle timeout while hidden
+      // without risking false kills from OS background timer throttling.
+      scheduleHeartbeat(lane);
+      return;
+    }
+    const slept = !forceCheck && Boolean(lane.hbScheduledAt && Date.now() - lane.hbScheduledAt >= (lane.hbInterval || HEARTBEAT_MS) + 15000);
     if (lane.pongCapable || forceCheck || slept) {
-      clearTimeout(lane.pongTimer);
-      lane.pongTimer = setTimeout(() => {
-        lane.pongTimer = 0;
-        laneFailed(lane);
-      }, forceCheck ? 4000 : PONG_TIMEOUT_MS);
+      waitForPong(lane, timeout, !forceCheck && !slept);
     } else {
       scheduleHeartbeat(lane);
     }
   }
 
-  function probeLiveLanes() {
+  function probeLiveLanes(changedNetwork = false) {
     if (!keepalive || closed) return;
     lastActiveWall = Date.now();
-    for (const lane of lanes.values()) {
-      if (lane.opened && lane.received && !lane.done) sendPing(lane, true);
-    }
+    for (const lane of lanes.values()) sendPing(lane, true, changedNetwork);
   }
 
   function onOnline() {
+    if (closed) return;
     if (ready && ticketRemaining() < 45000 && !renewal && !closed) void currentTicket();
-    probeLiveLanes();
+    const now = performance.now();
+    if (now - switchAt < 350) return;
+    switchAt = now;
+    // A socket can still say OPEN on a defunct interface. Never hand one
+    // of those unused sockets to the next native OPEN.
+    while (standbyPool.length) discardStandby(standbyPool[0]);
+    if (startupDeadline) for (const lane of lanes.values()) scheduleEarlyRetry(lane, true);
+    probeLiveLanes(true);
+    // Do not inspect bufferedAmount synchronously after sending PING.
+    // Chromium counts that frame itself until the next network turn.
+    if (prewarm && !switchTimer && now - lastReplacement >= STANDBY_IDLE_MS && lanes.size) {
+      switchTimer = setTimeout(() => {
+        switchTimer = 0;
+        const auth = standbyTicket();
+        const stalled = stalledLaneCount();
+        if (closed || !prewarm || !auth || !stalled) return;
+        lastReplacement = performance.now();
+        const count = Math.min(2, stalled);
+        for (let i = 0; i < count; i++) addStandby(auth, 1);
+      }, 350);
+    }
+  }
+
+  function stalledLaneCount() {
+    let count = 0;
+    for (const lane of lanes.values()) {
+      if (lane.pongTimer && lane.socket && !socketBuffer(lane.socket)) count++;
+    }
+    return count;
+  }
+
+  function confirmReplacement(entry) {
+    // A fresh authenticated handshake proves the new interface works.
+    // Keep the original PONG window if either path is slow or congested.
+    const now = performance.now();
+    const elapsed = now - entry.startedAt;
+    if (elapsed < 0 || elapsed > 750) return;
+    for (const lane of lanes.values()) {
+      if (!lane.pongTimer || lane.slowReply || !lane.socket || socketBuffer(lane.socket)) continue;
+      const grace = Math.max(1600, 500 + 4 * elapsed, lane.switchGrace || 0);
+      const pending = lane.pongTimer;
+      clearTimeout(lane.switchCheck);
+      lane.switchCheck = setTimeout(() => {
+        lane.switchCheck = 0;
+        const backed = (entry.ws.readyState === WebSocket.OPEN && standbyPool.indexOf(entry) >= 0) ||
+          Boolean(entry.switchCutover) ||
+          standbyPool.some(s => s.opened && s.ws.readyState === WebSocket.OPEN);
+        if (lane.pongTimer === pending && !socketBuffer(lane.socket) && backed) {
+          entry.switchCutover = true;
+          laneFailed(lane, false, true);
+        }
+      }, Math.max(400, switchAt + grace - now));
+    }
+  }
+
+  function onNetworkChange() {
+    const type = network.type;
+    // Ignore throughput estimates and ambiguous links. Some WebViews switch
+    // interfaces without ever going offline.
+    if (type !== 'wifi' && type !== 'cellular' && type !== 'ethernet') return;
+    const previous = networkType;
+    networkType = type;
+    if (previous && previous !== type) onOnline();
   }
 
   function onVisibilityChange() {
     if (typeof document === 'undefined') return;
     if (document.hidden) {
       lastActiveWall = Date.now();
-      for (const lane of lanes.values()) clearHeartbeat(lane);
+      for (const lane of lanes.values()) {
+        clearHeartbeat(lane);
+        scheduleHeartbeat(lane);
+      }
       return;
     }
     if (ready && ticketRemaining() < 45000 && !renewal && !closed) void currentTicket();
-    if (Date.now() - lastActiveWall >= 5000) {
-      probeLiveLanes();
-    } else {
-      lastActiveWall = Date.now();
-      for (const lane of lanes.values()) scheduleHeartbeat(lane);
+    const nowWall = Date.now();
+    const hiddenMs = nowWall - lastActiveWall;
+    lastActiveWall = nowWall;
+    for (const lane of lanes.values()) {
+      const silentMs = lane.lastRxWall ? nowWall - lane.lastRxWall : hiddenMs;
+      if (silentMs >= VISIBILITY_PROBE_MS) sendPing(lane, true, false);
+      else scheduleHeartbeat(lane);
     }
+  }
+
+  function discardSocket(ws) {
+    if (!ws) return;
+    ws.onopen = ws.onmessage = ws.onclose = null;
+    if (ws.readyState < 2) {
+      try { ws.close(); } catch (_e) {}
+    }
+  }
+
+  function discardStandby(entry) {
+    if (!entry) return;
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = 0;
+    const index = standbyPool.indexOf(entry);
+    if (index >= 0) standbyPool.splice(index, 1);
+    discardSocket(entry.ws);
+  }
+
+  function standbyTicket() {
+    if (ready && ticketRemaining() > 15000) return ticket;
+    if (!started && fast && tokenPattern.test(fast.ticket != null ? fast.ticket : '') &&
+        Math.floor(fast.ttl - performance.now() / 1000) > 15) {
+      return fast.ticket;
+    }
+    return '';
+  }
+
+  function warmStandby() {
+    if (!prewarm || closed || delivered || standbyCreated >= STANDBY_MAX_CREATED) return;
+    const auth = standbyTicket();
+    if (!auth) return;
+    while (standbyPool.length < STANDBY_POOL_TARGET && standbyCreated < STANDBY_MAX_CREATED) {
+      if (!addStandby(auth, 0)) return;
+      standbyCreated++;
+    }
+  }
+
+  function warmActiveStandby() {
+    if (!prewarm || closed || !ready || !delivered || standbyPool.length || lanes.size < 2) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (activeStandbyCount >= ACTIVE_WARM_LIMIT) return;
+    const now = performance.now();
+    if (now - switchAt < STANDBY_IDLE_MS || now - lastActiveWarm < ACTIVE_WARM_COOLDOWN_MS) return;
+    const auth = standbyTicket();
+    if (!auth) return;
+    lastActiveWarm = now;
+    if (addStandby(auth, 2)) activeStandbyCount++;
+  }
+
+  function addStandby(auth, mode) {
+    const protocol = protoPrefix + auth + '.0';
+    let ws;
+    try { ws = new WebSocket(wsUrl(), protocol); }
+    catch (_e) { if (mode === 0) prewarm = false; return false; }
+    ws.binaryType = 'arraybuffer';
+    const entry = { ws, protocol, opened: false, switchCutover: false, startedAt: performance.now(), startedWall: Date.now(), idleTimer: 0 };
+    entry.idleTimer = setTimeout(() => discardStandby(entry), STANDBY_IDLE_MS);
+    ws.onopen = () => {
+      if (closed || standbyPool.indexOf(entry) < 0) { discardSocket(ws); return; }
+      if (ws.protocol !== protocol) { prewarm = false; discardStandby(entry); return; }
+      entry.opened = true;
+      if (mode === 1) confirmReplacement(entry);
+      // SID 0 is not bound until the first OPEN. A ready spare may win
+      // even after a different, still CONNECTING spare was allocated.
+      for (const lane of lanes.values()) {
+        if (lane.unbound && !lane.opened && lane.firstBusinessEnd && lane.socket.readyState === 0) {
+          takeStandby(entry);
+          clearUpgrade(lane);
+          discardSocket(lane.socket);
+          attachUpgrade(lane, ws, protocol, entry.startedAt, true);
+          break;
+        }
+      }
+    };
+    ws.onclose = event => {
+      if (standbyPool.indexOf(entry) < 0) return;
+      discardStandby(entry);
+      if (event && event.code === 4001) { parentFailed(); return; }
+      if (!entry.opened && mode === 0) prewarm = false;
+    };
+    standbyPool.push(entry);
+    return true;
+  }
+
+  function takeStandby(entry) {
+    standbyPool.splice(standbyPool.indexOf(entry), 1);
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = 0;
+    return entry;
+  }
+
+  function claimStandby() {
+    const nowMono = performance.now();
+    const nowWall = Date.now();
+    for (let i = standbyPool.length - 1; i >= 0; i--) {
+      const entry = standbyPool[i];
+      if (entry.ws.readyState >= 2 || nowMono - entry.startedAt >= STANDBY_IDLE_MS ||
+          nowWall - entry.startedWall >= STANDBY_IDLE_MS) {
+        discardStandby(entry);
+      }
+    }
+    let picked = -1;
+    for (let i = 0; i < standbyPool.length; i++) {
+      if (standbyPool[i].opened && standbyPool[i].ws.readyState === WebSocket.OPEN) {
+        picked = i;
+        break;
+      }
+    }
+    if (picked < 0) {
+      for (let i = 0; i < standbyPool.length; i++) {
+        if (standbyPool[i].ws.readyState === 0) {
+          picked = i;
+          break;
+        }
+      }
+    }
+    if (picked < 0) return null;
+    return takeStandby(standbyPool[picked]);
+  }
+
+  function clearHint(lane) {
+    clearTimeout(lane.hintTimer);
+    if (lane.hintRequest) {
+      lane.hintRequest.abort();
+      lane.hintRequest = null;
+    }
+  }
+
+  function clearUpgrade(lane) {
+    clearHint(lane);
+    clearTimeout(lane.handshake);
+    clearTimeout(lane.earlyTimer);
+    lane.earlyTimer = 0;
   }
 
   function finish(lane, notify) {
@@ -2519,7 +3340,7 @@ function runBridge(origin, fast, bootstrap) {
     lane.done = true;
     lanes.delete(lane.id);
     clearTimeout(lane.timer);
-    clearTimeout(lane.handshake);
+    clearUpgrade(lane);
     clearTimeout(lane.firstTimer);
     clearTimeout(lane.retryTimer);
     lane.retryTimer = 0;
@@ -2527,26 +3348,33 @@ function runBridge(origin, fast, bootstrap) {
     pendingBytes -= lane.bytes;
     pendingItems -= lane.queue.length - lane.head;
     lane.queue.length = lane.bytes = lane.head = 0;
-    const ws = lane.socket;
+    discardSocket(lane.socket);
     lane.socket = null;
-    if (ws) {
-      ws.onopen = ws.onmessage = ws.onclose = null;
-      if (ws.readyState < 2) {
-        try { ws.close(); } catch (_e) {}
-      }
-    }
     if (notify && !closed) {
       const frame = new ArrayBuffer(8);
       new DataView(frame).setUint32(0, 3 * 0x1000000 + lane.id);
       try { port.postMessage(frame, [frame]); } catch (_e) { fail(); }
     }
+    if (recoveryUsed && !delivered && !lanes.size && !closed) fail();
   }
 
-  function laneFailed(lane, sentClose = false) {
+  function laneFailed(lane, sentClose = false, replacementReady = false) {
     if (closed || lane.done) return;
     const lastStartupLane = !delivered && lanes.size === 1 && (startupDeadline || lane.initialBytes > 64);
-    finish(lane, !lastStartupLane && !sentClose);
-    if (lastStartupLane) fail();
+    // A timed-out handshake may already have consumed the id on the
+    // Worker. Ask for a new id on rejection, never resubmit client DATA.
+    const expiredUpgrade = !lane.opened && lane.timedOutUpgrade;
+    const remaining = expiredUpgrade
+      ? (startupDeadline && startupDeadline - performance.now() > 2500 ? startupDeadline - performance.now() - 500 : 0)
+      : (lane.requestAt === undefined ? 0 : lane.requestAt + 5000 - performance.now());
+    const recover = lastStartupLane && (sentClose || expiredUpgrade || replacementReady) && !recoveryUsed && remaining > 0;
+    finish(lane, !sentClose && (!lastStartupLane || recover));
+    if (!lastStartupLane || closed) return;
+    // Give the client one chance inside the remaining startup / first-response window.
+    if (recover) {
+      recoveryUsed = true;
+      recoveryTimer = setTimeout(() => { if (!delivered) fail(); }, Math.min(2000, remaining));
+    } else fail();
   }
 
   function clearInit() {
@@ -2566,26 +3394,33 @@ function runBridge(origin, fast, bootstrap) {
     lifetime.abort();
     clearInit();
     clearTimeout(startupTimer);
+    clearTimeout(recoveryTimer);
+    clearTimeout(switchTimer);
     clearTimeout(trafficTimer);
     if (typeof removeEventListener === 'function') removeEventListener('online', onOnline);
+    if (network) {
+      try { network.removeEventListener('change', onNetworkChange); } catch (_e) {}
+    }
     if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
       document.removeEventListener('visibilitychange', onVisibilityChange);
     } else if (typeof removeEventListener === 'function') {
       removeEventListener('visibilitychange', onVisibilityChange);
     }
+    while (standbyPool.length) discardStandby(standbyPool[0]);
     for (const lane of lanes.values()) finish(lane, false);
     used.clear();
     try { if (port) port.close(); } catch (_e) {}
     if (ticket && ticketRemaining() > 0) {
       try {
-        fetch(origin + '/api/v1/session', {
+        fetch(origin + sessionPath, {
           method: 'DELETE', keepalive: true, mode: 'same-origin', credentials: 'omit',
           redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
           headers: { Authorization: 'Bearer ' + ticket },
         }).catch(() => {});
       } catch (_e) {}
     }
-    ticket = grant = '';
+    fast = null;
+    ticket = grant = bootstrap = '';
   }
 
   function fail() {
@@ -2646,14 +3481,14 @@ function runBridge(origin, fast, bootstrap) {
         if (response.body) response.body.cancel().catch(() => {});
         if (!control.signal.aborted) {
           const status = response.status;
-          if (status < 500 && status !== 408 && status !== 429) return rejected;
+          if (status >= 400 && status < 500 && status !== 408 && status !== 429) return rejected;
           const after = response.headers.get('Retry-After');
           if (after !== null) {
             const delay = /^\d+$/.test(after) ? Number(after) * 1000 : Date.parse(after) - Date.now();
             if (delay > 0) {
               retryAfter = delay;
               // Preserve the server's wait across separate renewal batches.
-              if (path === '/api/v1/session/renew') renewalNotBefore = performance.now() + delay;
+              if (path === renewPath) renewalNotBefore = performance.now() + delay;
             }
           }
         }
@@ -2697,7 +3532,10 @@ function runBridge(origin, fast, bootstrap) {
     // All lanes opened together share a renewal, while established lanes continue.
     if (!renewal && performance.now() < renewalNotBefore) return null;
     if (!renewal) renewal = (async () => {
-      const result = await request('/api/v1/session/renew', grant, undefined, 204);
+      let result = await request(renewPath, grant, undefined, 204);
+      if (!closed && result === rejected && fallbackLegacyEp()) {
+        result = await request(renewPath, grant, undefined, 204);
+      }
       if (closed || !result) return null;
       if (result === rejected) { parentFailed(); return null; }
       try {
@@ -2728,7 +3566,7 @@ function runBridge(origin, fast, bootstrap) {
 
   function flush(lane, onCredit = false, bufferedAtWake) {
     const ws = lane.socket;
-    if (closed || lane.done || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if (closed || lane.done || !lane.opened || !ws || ws.readyState !== WebSocket.OPEN) return;
     if (lane.timer) {
       // Only bypass a buffer retry. Keep the yield between full send batches.
       if (!onCredit || !lane.stallDelay) return;
@@ -2748,8 +3586,10 @@ function runBridge(origin, fast, bootstrap) {
       bufferedAtWake = undefined;
       if (buffered > socketBufferLimit - first.byteLength) break;
       let length = first.byteLength, last = lane.head + 1;
+      let batchHasData = new DataView(first).getUint8(0) === 2;
       while (last < lane.queue.length && length + lane.queue[last].byteLength <= 32768 &&
              buffered + length + lane.queue[last].byteLength <= socketBufferLimit) {
+        if (!batchHasData && new DataView(lane.queue[last]).getUint8(0) === 2) batchHasData = true;
         length += lane.queue[last++].byteLength;
       }
       let data = first;
@@ -2764,10 +3604,11 @@ function runBridge(origin, fast, bootstrap) {
       }
       ws.send(data);
       bufferedUpperBound += length;
-      if (lane.received) scheduleHeartbeat(lane);
+      if (batchHasData && lane.received) armTxWatchdog(lane);
       if (lane.firstBusinessEnd && last >= lane.firstBusinessEnd) {
         lane.firstBusinessEnd = 0;
         setFirstDeadline(lane, firstDataMs);
+        lane.requestAt = lane.firstDeadline - firstDataMs;
         lane.firstReplyCeiling = lane.firstDeadline + firstUploadExtensionMs;
       }
       progressed = true;
@@ -2805,162 +3646,295 @@ function runBridge(origin, fast, bootstrap) {
     }, lane.stallDelay);
   }
 
-  function retryStartupLane(lane, ws, delayMs) {
+  // A quick navigation alone cannot distinguish a queued upgrade from a
+  // delayed 101. Ask once, only while a second unbound socket is waiting.
+  // Never delay the ordinary retry for a missing or inconclusive answer.
+  function checkPendingUpgrade(lane, ws, rttMs, retry) {
+    if (hintUsed || !(rttMs > 0 && rttMs <= 450) || !standbyPool.length) return;
+    const triggerMs = Math.max(360, Math.round(rttMs * 2 + 120));
+    const checkTimeoutMs = Math.min(450, Math.max(180, Math.round(rttMs * 2 + 40)));
+    const pending = () => !closed && startupDeadline && !earlyRetryUsed && !lane.done &&
+      lane.unbound && lane.socket === ws && ws.readyState === 0 && lane.firstBusinessEnd &&
+      (typeof document === 'undefined' || !document.hidden) && standbyPool.some(item => item.ws.readyState === 0);
+    lane.hintTimer = setTimeout(async () => {
+      if (hintUsed || !pending() || !ticket || ticketRemaining() < 10000) return;
+      hintUsed = true;
+      const controller = lane.hintRequest = new AbortController();
+      const start = performance.now();
+      const timeout = lane.hintTimer = setTimeout(() => controller.abort(), checkTimeoutMs);
+      try {
+        const response = await fetch(origin + sessionPath, {
+          method: 'HEAD', mode: 'same-origin', credentials: 'omit', redirect: 'error',
+          cache: 'no-store', referrerPolicy: 'no-referrer', signal: controller.signal,
+          headers: { Authorization: 'Bearer ' + ticket },
+        });
+        const elapsed = performance.now() - start;
+        const idle = response.headers.get('X-Sync-Idle') === '1' || response.headers.get('X-Carrier-Idle') === '1';
+        if (controller.signal.aborted || elapsed >= checkTimeoutMs || response.status !== 204 ||
+            !idle || !pending()) return;
+        const at = lane.upgradeAt + Math.max(560, 300 + 3 * rttMs, 300 + 2 * elapsed);
+        lane.hintTimer = setTimeout(() => {
+          if (pending()) retry(true);
+        }, Math.max(0, at - performance.now()));
+      } catch (_e) {
+        // Offline, old server or slow request. Keep the original timer.
+      } finally {
+        clearTimeout(timeout);
+        if (lane.hintRequest === controller) lane.hintRequest = null;
+      }
+    }, Math.max(0, lane.upgradeAt + triggerMs - performance.now()));
+  }
+
+  // Chromium can serialize upgrades to one endpoint. A SID 0 socket still
+  // in CONNECTING has sent neither OPEN nor DATA, so it is safe to release
+  // it to unblock the next standby. Explicit ids keep their full deadline.
+  function scheduleEarlyRetry(lane, switched) {
+    const ws = lane.socket;
+    // If a switch interrupts the second unbound socket, spend only the
+    // last regular retry. Never abandon an explicit retry early.
+    const switchedAgain = switched && lane.unbound && lane.retries === 1;
+    if (!startupDeadline || ((earlyRetryUsed || lane.retries) && !switchedAgain) || lane.opened || !lane.firstBusinessEnd ||
+        !ws || ws.readyState !== 0) return;
+    let at, rttMs = 0;
+    if (switched) {
+      clearHint(lane);
+      at = performance.now() + (lane.unbound ? 350 : 1000);
+    } else {
+      if (!lane.unbound || lane.earlyTimer) return;
+      try {
+        const entry = performance.getEntriesByType && performance.getEntriesByType('navigation')[0];
+        if (entry && entry.responseStart > 0) {
+          rttMs = entry.requestStart > 0 && entry.responseStart > entry.requestStart ?
+            entry.responseStart - entry.requestStart : entry.responseStart;
+        }
+      } catch (_e) {}
+      at = lane.upgradeAt + Math.max(1200, 500 + 4 * rttMs);
+    }
+    if ((lane.earlyTimer && at >= lane.retryAt) || at >= lane.upgradeAt + startupUpgradeMs(0)) return;
+    clearTimeout(lane.earlyTimer);
+    lane.retryAt = at;
+    const retry = requireSpare => {
+      if ((earlyRetryUsed && !switchedAgain) || !startupDeadline || lane.done || ws !== lane.socket || ws.readyState !== 0 ||
+          startupDeadline - performance.now() <= 2500) return;
+      const spare = !switched && lane.unbound && claimStandby();
+      if (requireSpare && !spare) return;
+      earlyRetryUsed = true;
+      if (spare) {
+        lane.retries = 1;
+        clearUpgrade(lane);
+        discardSocket(ws);
+        attachUpgrade(lane, spare.ws, spare.protocol, performance.now(), true);
+      } else {
+        // Siblings may have claimed all spares, or a switch invalidated
+        // them. Release the head of the queue before an explicit retry.
+        lane.timedOutUpgrade = true;
+        retryStartupLane(lane, 0);
+      }
+    };
+    lane.earlyTimer = setTimeout(() => {
+      lane.earlyTimer = 0;
+      retry(false);
+    }, Math.max(0, at - performance.now()));
+    if (!switched) checkPendingUpgrade(lane, ws, rttMs, retry);
+  }
+
+  function retryStartupLane(lane, delayMs) {
     const retries = lane.retries || 0;
     if (lane.opened || retries >= 2 || !startupDeadline || startupDeadline - performance.now() <= 2500) return false;
     lane.retries = retries + 1;
-    lane.opening = false;
+    lane.opening = lane.unbound = false;
+    clearUpgrade(lane);
+    discardSocket(lane.socket);
     lane.socket = null;
-    clearTimeout(lane.handshake);
-    ws.onopen = ws.onmessage = ws.onclose = null;
-    if (ws.readyState < 2) {
-      try { ws.close(); } catch (_e) {}
-    }
     if (delayMs > 0) {
       lane.retryTimer = setTimeout(() => {
         lane.retryTimer = 0;
-        if (!closed && !lane.done) void openLane(lane);
+        void openLane(lane);
       }, delayMs);
-    } else if (!closed && !lane.done) {
-      void openLane(lane);
-    }
+    } else void openLane(lane);
     return true;
   }
 
   async function openLane(lane) {
-    if (lane.opening || lane.done || closed) return;
+    if (lane.opening || lane.retryTimer || lane.done || closed) return;
     lane.opening = true;
     try {
-      const remainingTicket = ticketRemaining();
-      if (remainingTicket > 10000 && remainingTicket < 45000 && !renewal && !closed) {
-        void currentTicket();
+      const standby = !lane.retries && claimStandby();
+      if (standby) {
+        if (standby.opened || performance.now() - standby.startedAt < startupUpgradeMs(0)) {
+          attachUpgrade(lane, standby.ws, standby.protocol, standby.startedAt, true);
+          warmStandby();
+          warmActiveStandby();
+          return;
+        }
+        discardSocket(standby.ws);
       }
+      const remainingTicket = ticketRemaining();
+      if (remainingTicket > 10000 && remainingTicket < 45000 && !renewal) void currentTicket();
       const auth = remainingTicket > 10000 ? ticket : await currentTicket();
       if (closed || lane.done) return;
       if (!auth) { laneFailed(lane); return; }
-      const upgradeMs = delivered ? 8000 : startupUpgradeMs(lane.retries || 0);
-      const remaining = startupDeadline ? startupDeadline - performance.now() : upgradeMs;
-      if (remaining <= 0) { fail(); return; }
-      const handshakeMs = Math.min(upgradeMs, remaining);
-      const handshakeDeadline = performance.now() + handshakeMs;
-      const protocol = 'tproxy-lane-v1.' + auth + '.' + lane.id;
-      const ws = lane.socket = new WebSocket(WS, protocol);
-      // A queued first packet can already be timing a ticket renewal.
-      // While CONNECTING only the bounded handshake timer owns this wait.
-      clearTimeout(lane.firstTimer);
-      lane.firstDeadline = 0;
-      ws.binaryType = 'arraybuffer';
-      lane.handshake = setTimeout(() => {
-        if (!lane.done && lane.socket === ws && !lane.opened && !retryStartupLane(lane, ws, 0)) laneFailed(lane);
-      }, handshakeMs);
-      ws.onopen = () => {
-        if (closed || lane.done || lane.socket !== ws) return;
-        if (ws.protocol !== protocol) { fail(); return; }
-        if (performance.now() >= handshakeDeadline) { laneFailed(lane); return; }
-        clearTimeout(lane.handshake);
-        lane.opened = true;
-        if (startupDeadline) {
-          clearTimeout(startupTimer);
-          startupDeadline = 0;
-        }
-        if (lane.firstBusinessEnd) setFirstDeadline(lane, firstUploadMs);
-        try { flush(lane); } catch (_e) { laneFailed(lane); }
-      };
-      ws.onmessage = event => {
-        if (closed || lane.done || lane.socket !== ws) return;
-        try {
-          const payload = toArrayBuffer(event.data);
-          if (!payload) throw Error();
-          let ended = false, hasData = false, credit = 0, pongs = 0, frameCount = 0;
-          let boundaries;
-          eachFrame(payload, (type, id, length, start, end, view) => {
-            if (id !== lane.id || ended) throw Error();
-            frameCount++;
-            if (type === 6 && !length) {
-              pongs++;
-              return;
-            }
-            if (port.postFrames && (start || end < payload.byteLength)) {
-              if (!boundaries) boundaries = [];
-              boundaries.push(end);
-            }
-            if (type === 3 && !length) ended = true;
-            else if (type === 2 && length) hasData = true;
-            else if (type === 4 && length === 4) {
-              const delta = view.getUint32(start + 8);
-              if (!delta) throw Error();
-              credit += delta;
-            }
-            else throw Error();
-          });
-          if (lane.pongTimer) {
-            clearTimeout(lane.pongTimer);
-            lane.pongTimer = 0;
-          }
-          if (pongs) {
-            lane.pongCapable = true;
-            if (pongs === frameCount) {
-              scheduleHeartbeat(lane);
-              return;
-            }
-          }
-          if (lane.firstDeadline && performance.now() >= lane.firstDeadline) {
-            laneFailed(lane);
+      const protocol = protoPrefix + auth + '.' + lane.id;
+      attachUpgrade(lane, new WebSocket(wsUrl(), protocol), protocol, performance.now(), false);
+      warmActiveStandby();
+    } catch (_e) { laneFailed(lane); }
+  }
+
+  function attachUpgrade(lane, ws, protocol, startedAt, unbound) {
+    lane.socket = ws;
+    lane.unbound = unbound;
+    lane.upgradeAt = startedAt;
+    clearTimeout(lane.firstTimer);
+    lane.firstDeadline = 0;
+    ws.binaryType = 'arraybuffer';
+    const limit = delivered ? 8000 : startupUpgradeMs(lane.retries || 0);
+    const alreadyOpen = unbound && ws.readyState === WebSocket.OPEN;
+    const deadline = Math.min(startupDeadline || Infinity, alreadyOpen ? Infinity : startedAt + limit);
+    ws.onclose = event => {
+      if (closed || lane.done || lane.socket !== ws) return;
+      if (event && event.code === 4001) { parentFailed(); return; }
+      if (event && event.code === 1008) { fail(); return; }
+      if (customEp && !delivered && !lane.opened && lane.retries >= 1) fallbackLegacyEp();
+      if (unbound && !lane.opened) {
+        // Older servers can reject SID 0. Fall back without replaying OPEN.
+        prewarm = false;
+        while (standbyPool.length) discardStandby(standbyPool[0]);
+      }
+      if (!retryStartupLane(lane, unbound ? 0 : lane.retries ? 300 : 80)) laneFailed(lane);
+    };
+    const accept = () => {
+      if (closed || lane.done || lane.opened || lane.socket !== ws) return;
+      if (ws.protocol !== protocol) { fail(); return; }
+      if (performance.now() >= deadline) { laneFailed(lane); return; }
+      lane.opened = true;
+      lane.unbound = false;
+      clearUpgrade(lane);
+      ws.onopen = null;
+      if (startupDeadline) {
+        clearTimeout(startupTimer);
+        startupDeadline = 0;
+      }
+      watchOpenLane(lane, ws);
+      if (lane.firstBusinessEnd) setFirstDeadline(lane, firstUploadMs);
+      try { flush(lane); } catch (_e) { laneFailed(lane); }
+    };
+    if (alreadyOpen) { accept(); return; }
+    ws.onopen = accept;
+    lane.handshake = setTimeout(() => {
+      if (!lane.done && lane.socket === ws && !lane.opened) {
+        lane.timedOutUpgrade = true;
+        if (!retryStartupLane(lane, 0)) laneFailed(lane);
+      }
+    }, deadline - performance.now());
+    if (unbound) scheduleEarlyRetry(lane, false);
+  }
+
+  function watchOpenLane(lane, ws) {
+    ws.onmessage = event => {
+      if (closed || lane.done || lane.socket !== ws) return;
+      try {
+        const payload = toArrayBuffer(event.data);
+        if (!payload) throw Error();
+        let ended = false, hasData = false, credit = 0, pongs = 0, frameCount = 0;
+        let boundaries;
+        eachFrame(payload, (type, id, length, start, end, view) => {
+          if (id !== lane.id || ended) throw Error();
+          frameCount++;
+          if (type === 6 && length <= 128) {
+            pongs++;
             return;
           }
-          let forward = payload;
-          let forwardBounds = boundaries;
-          if (pongs) {
-            const keepSlices = [];
-            eachFrame(payload, (type, _id, _len, start, end) => {
-              if (type !== 6) keepSlices.push([start, end]);
-            });
-            let total = 0;
-            for (let i = 0; i < keepSlices.length; i++) total += keepSlices[i][1] - keepSlices[i][0];
-            const joined = new Uint8Array(total);
-            const src = new Uint8Array(payload);
-            const nextBounds = [];
-            let pos = 0;
-            for (let i = 0; i < keepSlices.length; i++) {
-              const part = src.subarray(keepSlices[i][0], keepSlices[i][1]);
-              joined.set(part, pos);
-              pos += part.byteLength;
-              nextBounds.push(pos);
+          if (port.postFrames && (start || end < payload.byteLength)) {
+            if (!boundaries) boundaries = [];
+            boundaries.push(end);
+          }
+          if (type === 3 && !length) ended = true;
+          else if (type === 2 && length) hasData = true;
+          else if (type === 4 && length === 4) {
+            const delta = view.getUint32(start + 8);
+            if (!delta) throw Error();
+            credit += delta;
+          }
+          else throw Error();
+        });
+        if (lane.pongTimer) {
+          clearTimeout(lane.pongTimer);
+          lane.pongTimer = 0;
+        }
+        if (lane.txAckTimer) {
+          clearTimeout(lane.txAckTimer);
+          lane.txAckTimer = 0;
+        }
+        if (lane.probeRetry || lane.switchCheck) {
+          clearTimeout(lane.probeRetry);
+          clearTimeout(lane.switchCheck);
+          lane.probeRetry = lane.switchCheck = 0;
+        }
+        lane.pongMisses = 0;
+        lane.pongAllowRetry = false;
+        lane.lastRxWall = Date.now();
+        if (pongs) {
+          lane.pongCapable = true;
+          if (pongs === frameCount) {
+            scheduleHeartbeat(lane);
+            return;
+          }
+        }
+        if (lane.firstDeadline && performance.now() >= lane.firstDeadline) {
+          laneFailed(lane);
+          return;
+        }
+        let forward = payload;
+        let forwardBounds = boundaries;
+        if (pongs) {
+          const keepSlices = [];
+          eachFrame(payload, (type, _id, _len, start, end) => {
+            if (type !== 6) keepSlices.push([start, end]);
+          });
+          let total = 0;
+          for (let i = 0; i < keepSlices.length; i++) total += keepSlices[i][1] - keepSlices[i][0];
+          const joined = new Uint8Array(total);
+          const src = new Uint8Array(payload);
+          const nextBounds = [];
+          let pos = 0;
+          for (let i = 0; i < keepSlices.length; i++) {
+            const part = src.subarray(keepSlices[i][0], keepSlices[i][1]);
+            joined.set(part, pos);
+            pos += part.byteLength;
+            nextBounds.push(pos);
+          }
+          forward = joined.buffer;
+          forwardBounds = port.postFrames && nextBounds.length > 1 ? nextBounds : undefined;
+        }
+        noteTraffic(0, forward.byteLength);
+        if (forwardBounds) port.postFrames(forward, forwardBounds);
+        else port.postMessage(forward, [forward]);
+        if (hasData && ready && !closed && !renewal &&
+            !(typeof document !== 'undefined' && document.hidden) &&
+            ticketRemaining() < 45000) {
+          void currentTicket();
+        }
+        if (hasData && !lane.received) {
+          delivered = lane.received = true;
+          const elapsed = performance.now() - lane.requestAt;
+          lane.slowReply = !(elapsed >= 0 && elapsed <= 750);
+          if (!lane.slowReply) lane.switchGrace = 500 + 4 * elapsed;
+          clearTimeout(lane.firstTimer);
+          lane.firstDeadline = lane.firstBusinessEnd = 0;
+          lane.firstReplyCeiling = 0;
+        }
+        if (ended) laneFailed(lane, true);
+        else {
+          if (lane.received) scheduleHeartbeat(lane);
+          if (credit) {
+            if (lane.firstReplyCeiling) extendFirstReply(lane, credit);
+            if (lane.timer) {
+              try { flush(lane, true); } catch (_e) { laneFailed(lane); }
             }
-            forward = joined.buffer;
-            forwardBounds = port.postFrames && nextBounds.length > 1 ? nextBounds : undefined;
           }
-          noteTraffic(0, forward.byteLength);
-          if (forwardBounds) port.postFrames(forward, forwardBounds);
-          else port.postMessage(forward, [forward]);
-          if (hasData && !lane.received) {
-            delivered = lane.received = true;
-            clearTimeout(lane.firstTimer);
-            lane.firstDeadline = lane.firstBusinessEnd = 0;
-            lane.firstReplyCeiling = 0;
-          }
-          if (ended) laneFailed(lane, true);
-          else {
-            if (lane.received) scheduleHeartbeat(lane);
-            if (credit) {
-              if (lane.firstReplyCeiling) extendFirstReply(lane, credit);
-              if (lane.timer) {
-                try { flush(lane, true); } catch (_e) { laneFailed(lane); }
-              }
-            }
-          }
-        } catch (_e) { fail(); }
-      };
-      ws.onclose = event => {
-        if (closed || lane.done || lane.socket !== ws) return;
-        if (event && event.code === 4001) { parentFailed(); return; }
-        if (event && event.code === 1008) { fail(); return; }
-        if (retryStartupLane(lane, ws, (lane.retries || 0) ? 300 : 80)) return;
-        laneFailed(lane);
-      };
-    } catch (_e) {
-      laneFailed(lane);
-    }
+        }
+      } catch (_e) { fail(); }
+    };
   }
 
   function extendFirstReply(lane, credit) {
@@ -3014,7 +3988,14 @@ function runBridge(origin, fast, bootstrap) {
       if (type === 2 && !lane.received && lane.initialBytes <= 64) {
         lane.initialBytes += length;
         // Mark the first frame reaching past the header during its existing parse.
-        if (lane.initialBytes > 64) lane.firstBusinessEnd = lane.queue.length;
+        if (lane.initialBytes > 64) {
+          lane.firstBusinessEnd = lane.queue.length;
+          // Only now can the upgrade, queue or reply deadline take over.
+          if (recoveryTimer) {
+            clearTimeout(recoveryTimer);
+            recoveryTimer = 0;
+          }
+        }
       }
       if (!firstLane) firstLane = lane;
       if (lane === firstLane) firstBuffered = queued;
@@ -3032,6 +4013,7 @@ function runBridge(origin, fast, bootstrap) {
   function dispatch(lane, buffered) {
     if (lane.done || !ready) return;
     if (!lane.opening) void openLane(lane);
+    else if (lane.unbound && !lane.opened) scheduleEarlyRetry(lane, false);
     else {
       try { flush(lane, false, buffered); } catch (_e) { laneFailed(lane); }
     }
@@ -3051,7 +4033,10 @@ function runBridge(origin, fast, bootstrap) {
         grant = fast.grant;
         welcome = new Uint8Array([17, 0, 0, 0, 0, 0, 0, 0]).buffer;
       } else {
-        const result = await request('/api/v1/session', bootstrap, first, 200);
+        let result = await request(sessionPath, bootstrap, first, 200);
+        if (!closed && result === rejected && fallbackLegacyEp()) {
+          result = await request(sessionPath, bootstrap, first, 200);
+        }
         if (!result || result === rejected || closed) { fail(); return; }
         welcome = result.welcome;
         const { headers } = result.response;
@@ -3061,6 +4046,7 @@ function runBridge(origin, fast, bootstrap) {
         grant = headers.get('X-Session-Renewal');
         if (!tokenPattern.test(grant != null ? grant : '')) throw Error();
         keepalive = headers.get('X-Carrier-Keepalive') === '1';
+        prewarm = headers.get('X-Carrier-Prewarm') === '1';
         updateTicket(headers.get('X-Session-Token'), Number(headers.get('X-Session-TTL')));
       }
       fast = null;
@@ -3069,6 +4055,7 @@ function runBridge(origin, fast, bootstrap) {
       port.postMessage(welcome, [welcome]);
       report('connected');
       for (const lane of lanes.values()) void openLane(lane);
+      if (prewarm) warmStandby();
     } catch (_e) { fail(); }
   }
 
@@ -3097,6 +4084,7 @@ function runBridge(origin, fast, bootstrap) {
       startupDeadline = performance.now() + startMs;
       startupTimer = setTimeout(fail, startMs);
       port.start();
+      warmStandby();
       if (beforeConnect) beforeConnect();
       report('connecting');
     } catch (_e) { fail(); }
@@ -3115,6 +4103,14 @@ function runBridge(origin, fast, bootstrap) {
   });
   addEventListener('pagehide', shutdown, { once: true });
   addEventListener('online', onOnline);
+  try {
+    const connection = typeof navigator !== 'undefined' && navigator.connection;
+    if (connection && typeof connection.addEventListener === 'function' && typeof connection.removeEventListener === 'function') {
+      connection.addEventListener('change', onNetworkChange);
+      network = connection;
+      onNetworkChange();
+    }
+  } catch (_e) { /* Network Information is optional. */ }
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', onVisibilityChange);
   } else if (typeof addEventListener === 'function') {
@@ -3179,6 +4175,8 @@ function runBridge(origin, fast, bootstrap) {
       adapter.close();
       shutdown();
     }
+  } else if (prewarm && typeof window !== 'undefined' && window.parent && window.parent !== window) {
+    warmStandby();
   }
 }
 
@@ -3479,6 +4477,7 @@ function portalLinkActions() {
   function hide() {
     epoch++;
     expand(false);
+    if (credential) notice.textContent = '';
     restore();
   }
 
@@ -3551,6 +4550,7 @@ function portalLinkActions() {
   if (typeof document.addEventListener === 'function') document.addEventListener('keydown', onKey);
   else addEventListener('keydown', onKey);
   addEventListener('pagehide', discard);
+  addEventListener('beforeprint', hide);
   addEventListener('pageshow', event => {
     if (event.persisted && !credential) expire();
   });
@@ -3560,7 +4560,7 @@ function portalLinkActions() {
       return;
     }
     if (!credential) expire();
-    else canUse();
+    else if (canUse()) copy.disabled = reveal.disabled = false;
   };
   if (typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', onVis);
   else addEventListener('visibilitychange', onVis);
@@ -3568,18 +4568,31 @@ function portalLinkActions() {
 
 const portalLinkSource = portalLinkActions.toString();
 
-function loginFormActions() {
-  const input = document.getElementById('k');
-  const toggle = document.getElementById('t');
+function loginFormActions(inputId, toggleId) {
+  const input = document.getElementById(inputId);
+  const toggle = document.getElementById(toggleId);
   if (!input || !toggle) return;
   toggle.hidden = false;
-  toggle.addEventListener('click', () => {
-    const show = input.type === 'password';
+  function display(show) {
     input.type = show ? 'text' : 'password';
     toggle.textContent = show ? 'Hide' : 'Show';
     toggle.setAttribute('aria-pressed', show ? 'true' : 'false');
+  }
+  toggle.addEventListener('click', () => {
+    display(input.type === 'password');
     input.focus();
   });
+  function mask() {
+    if (input.type !== 'password') display(false);
+  }
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => { if (document.hidden) mask(); });
+    document.addEventListener('keydown', event => { if (event.key === 'Escape') mask(); });
+  }
+  if (typeof addEventListener === 'function') {
+    addEventListener('beforeprint', mask);
+    addEventListener('pagehide', () => { mask(); input.value = ''; });
+  }
 }
 
 const portalLoginSource = loginFormActions.toString();
@@ -3627,120 +4640,96 @@ ${portalArtSvg}
   return htmlResponse(body, csp, permissions + ', clipboard-read=(), clipboard-write=(self)', { form: true });
 }
 
-const disguiseFields = ['code', 'key', 'passphrase', 'access', 'pin', 'token'];
+const disguiseFields = ['ref', 'q', 'idx', 'item', 'doc', 'lookup'];
 
 const disguiseArchetypes = [
   {
-    eyebrow: 'Draft Review',
-    title: 'Protected Draft',
-    summary: 'This working copy is kept private while edits are underway. Enter the passcode to open it.',
-    label: 'Passcode',
-    placeholder: 'Enter passcode',
-    button: 'Continue',
-    footer: 'Unpublished document copy.',
-    invalid: 'Passcode not recognized. Please try again.',
-    rate: 'Too many attempts. Please wait a moment and try again.',
-    busy: 'Document service is temporarily unavailable.',
+    eyebrow: 'Index',
+    title: 'Field Notes',
+    summary: 'Short technical memos, format notes, and reading summaries kept in plain text.',
+    entries: [['Oct 2026', 'Layout grid checks and spacing defaults'], ['Sep 2026', 'Typography fallback notes for CJK text'], ['Aug 2026', 'Archive naming rules and checksums']],
+    label: 'Reference ID',
+    placeholder: 'Enter reference ID',
+    button: 'Lookup',
+    footer: 'Static notes index.',
+    invalid: 'No matching entry was found for that reference.',
+    rate: 'Too many lookups. Please pause briefly and try again.',
+    busy: 'Index is temporarily unavailable.',
   },
   {
-    eyebrow: 'Staging',
-    title: 'Preview Environment',
-    summary: 'Access to this pre-release snapshot is restricted to reviewers with a shared access key.',
-    label: 'Access key',
-    placeholder: 'Enter access key',
-    button: 'Open preview',
-    footer: 'Non-production preview build.',
-    invalid: 'Access key not recognized. Please check and retry.',
-    rate: 'Rate limit reached. Please retry shortly.',
-    busy: 'Preview environment is temporarily unavailable.',
-  },
-  {
-    eyebrow: 'Archive',
-    title: 'Shared Archive',
-    summary: 'This static collection contains read-only reference files shared outside the public index.',
-    label: 'Archive key',
-    placeholder: 'Enter archive key',
-    button: 'Unlock',
-    footer: 'Read-only static bundle.',
-    invalid: 'Incorrect archive key. Try again.',
-    rate: 'Too many requests. Please wait before trying again.',
+    eyebrow: 'Directory',
+    title: 'Reference Archive',
+    summary: 'Read-only static bundle of release checklists and engineering memos.',
+    entries: [['v2.4', 'Checklist for quarterly static exports'], ['v2.3', 'Image compression settings and ratios'], ['v2.1', 'Changelog formatting guidelines']],
+    label: 'Section code',
+    placeholder: 'Enter section code',
+    button: 'Open',
+    footer: 'Read-only snapshot.',
+    invalid: 'Section code not listed in this snapshot.',
+    rate: 'Please wait a moment before trying again.',
     busy: 'Archive is temporarily unavailable.',
   },
   {
-    eyebrow: 'Review Copy',
-    title: 'Client Proof',
-    summary: 'A private review page prepared for feedback prior to final delivery. Enter your review code below.',
-    label: 'Review code',
-    placeholder: 'Enter review code',
-    button: 'View proof',
-    footer: 'Prepared for review.',
-    invalid: 'Review code not accepted. Please verify and retry.',
-    rate: 'Too many tries. Please pause briefly before retrying.',
-    busy: 'Review copy is temporarily unavailable.',
-  },
-  {
-    eyebrow: 'Reference',
-    title: 'Internal Reference',
-    summary: 'Configuration checklists and plain-text technical notes intended for team circulation only.',
-    label: 'Entry code',
-    placeholder: 'Enter entry code',
-    button: 'Proceed',
-    footer: 'Reference edition.',
-    invalid: 'Entry code not valid. Please try again.',
-    rate: 'Attempt limit reached. Please try again later.',
-    busy: 'Reference index is temporarily unavailable.',
-  },
-  {
-    eyebrow: 'Release',
-    title: 'Release Gate',
-    summary: 'Release notes and verification artifacts for this milestone are gated until sign-off completes.',
-    label: 'Gate passphrase',
-    placeholder: 'Enter passphrase',
-    button: 'Enter',
-    footer: 'Milestone verification package.',
-    invalid: 'Passphrase did not match. Please try again.',
-    rate: 'Too many attempts. Please wait a minute.',
-    busy: 'Release package is temporarily unavailable.',
+    eyebrow: 'Journal',
+    title: 'Build Ledger',
+    summary: 'Recorded milestone dates, verification counts, and artifact notes.',
+    entries: [['#142', 'Verified static export reproducibility'], ['#139', 'Trimmed CSS tokens and font stacks'], ['#131', 'Updated manifest verification notes']],
+    label: 'Record locator',
+    placeholder: 'Enter locator',
+    button: 'Find',
+    footer: 'Plain-text ledger.',
+    invalid: 'No record matched that locator.',
+    rate: 'Lookup limit reached. Retry shortly.',
+    busy: 'Ledger is temporarily unavailable.',
   },
   {
     eyebrow: 'Notebook',
-    title: 'Project Notes',
-    summary: 'Short architecture drafts and meeting summaries kept off search indexes while active.',
-    label: 'Note password',
-    placeholder: 'Enter password',
-    button: 'Open notes',
+    title: 'Working Log',
+    summary: 'Collected sketches, reading links, and short summaries arranged by cycle.',
+    entries: [['Q4', 'Color contrast checks across light and dark modes'], ['Q3', 'Simplified navigation structure for mobile'], ['Q2', 'Notes on print stylesheets']],
+    label: 'Entry lookup',
+    placeholder: 'Enter entry ID',
+    button: 'View',
     footer: 'Updated periodically.',
-    invalid: 'Incorrect password. Please try again.',
-    rate: 'Too many attempts. Please slow down and retry.',
+    invalid: 'That entry was not found in the current list.',
+    rate: 'Too many requests. Please wait a minute.',
     busy: 'Notebook is temporarily unavailable.',
   },
   {
-    eyebrow: 'Reading Room',
-    title: 'Private Reader',
-    summary: 'A focused reading view for long-form technical drafts shared via direct link.',
-    label: 'Reader key',
-    placeholder: 'Enter reader key',
-    button: 'Read',
-    footer: 'Direct-link edition.',
-    invalid: 'Reader key not recognized. Please try again.',
-    rate: 'Too many attempts. Please try again shortly.',
-    busy: 'Reader view is temporarily unavailable.',
+    eyebrow: 'Handbook',
+    title: 'Style Guide',
+    summary: 'Internal copy standards, spacing tokens, and component review criteria.',
+    entries: [['01', 'Tone and punctuation conventions'], ['02', 'Minimum hit targets and focus styles'], ['03', 'Table density and wrapping rules']],
+    label: 'Document ID',
+    placeholder: 'Enter document ID',
+    button: 'Search',
+    footer: 'Working handbook.',
+    invalid: 'No document matched that identifier.',
+    rate: 'Please slow down and retry shortly.',
+    busy: 'Handbook is temporarily unavailable.',
+  },
+  {
+    eyebrow: 'Catalog',
+    title: 'Reading Room',
+    summary: 'Curated technical articles and benchmark write-ups organized for offline reading.',
+    entries: [['S08', 'Static site caching headers overview'], ['S05', 'Responsive typography scales'], ['S02', 'Browser rendering pipeline notes']],
+    label: 'Catalog code',
+    placeholder: 'Enter catalog code',
+    button: 'Fetch',
+    footer: 'Local reading list.',
+    invalid: 'No catalog item matches that code.',
+    rate: 'Too many queries. Please try again later.',
+    busy: 'Catalog is temporarily unavailable.',
   },
 ];
 
 const disguisePalettes = [
-  // Clean paper light
-  { scheme: 'light', bg: '#f6f7f9', card: '#ffffff', edge: '#e2e6ed', ink: '#18202c', muted: '#5a6577', well: '#f8f9fb', wellEdge: '#cfd6e2', btn: '#1d4ed8', btnHover: '#1e40af', btnInk: '#ffffff', accent: '#1d4ed8', errBg: '#fef2f2', errEdge: '#fecaca', errInk: '#991b1b', font: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' },
-  // Warm ivory editorial
-  { scheme: 'light', bg: '#f5f1e8', card: '#fdfbf7', edge: '#e4dccd', ink: '#262118', muted: '#6b6252', well: '#f8f4ec', wellEdge: '#d6ccb8', btn: '#2d261c', btnHover: '#17130e', btnInk: '#fdfbf7', accent: '#8c5a2b', errBg: '#fbf2ef', errEdge: '#e8c4b8', errInk: '#7d2f1a', font: 'Iowan Old Style, "Palatino Linotype", Georgia, serif' },
-  // Cool slate light
-  { scheme: 'light', bg: '#edf1f5', card: '#f9fbfd', edge: '#d5dde7', ink: '#16202e', muted: '#536275', well: '#ffffff', wellEdge: '#c6d1df', btn: '#0f766e', btnHover: '#115e59', btnInk: '#ffffff', accent: '#0f766e', errBg: '#fdf2f2', errEdge: '#f5c2c7', errInk: '#842029', font: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' },
-  // Soft neutral gray
-  { scheme: 'light', bg: '#f2f2f0', card: '#ffffff', edge: '#dededb', ink: '#1f1f1d', muted: '#60605a', well: '#f7f7f5', wellEdge: '#d0d0ca', btn: '#262624', btnHover: '#111110', btnInk: '#ffffff', accent: '#4b5563', errBg: '#fdf3f2', errEdge: '#f3c6c0', errInk: '#8a2c22', font: '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif' },
-  // Crisp charcoal dark
-  { scheme: 'dark', bg: '#111316', card: '#191c21', edge: '#2a2f38', ink: '#eef1f5', muted: '#959fad', well: '#101216', wellEdge: '#323844', btn: '#e6eaf0', btnHover: '#ffffff', btnInk: '#111316', accent: '#9bb4d8', errBg: 'rgba(239,68,68,0.12)', errEdge: 'rgba(248,113,113,0.34)', errInk: '#fca5a5', font: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif' },
-  // Subtle pine dark
-  { scheme: 'dark', bg: '#0f1615', card: '#16201e', edge: '#253532', ink: '#eaf1ef', muted: '#8fa5a0', well: '#0d1312', wellEdge: '#2e423e', btn: '#2c8a7b', btnHover: '#359e8d', btnInk: '#f4fbf9', accent: '#5db9a8', errBg: 'rgba(248,113,113,0.11)', errEdge: 'rgba(248,113,113,0.32)', errInk: '#fda4af', font: 'system-ui, -apple-system, "Segoe UI", sans-serif' },
+  { scheme: 'light', bg: '#f6f7f9', card: '#ffffff', edge: '#e2e6ed', ink: '#18202c', muted: '#5a6577', well: '#f8f9fb', wellEdge: '#cfd6e2', btn: '#1d4ed8', btnHover: '#1e40af', btnInk: '#ffffff', accent: '#1d4ed8', errBg: '#f3f4f6', errEdge: '#d1d5db', errInk: '#374151', font: '-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif' },
+  { scheme: 'light', bg: '#f5f1e8', card: '#fdfbf7', edge: '#e4dccd', ink: '#262118', muted: '#6b6252', well: '#f8f4ec', wellEdge: '#d6ccb8', btn: '#2d261c', btnHover: '#17130e', btnInk: '#fdfbf7', accent: '#8c5a2b', errBg: '#f3ede1', errEdge: '#d8ceb9', errInk: '#4d4131', font: 'Georgia,"Times New Roman",serif' },
+  { scheme: 'light', bg: '#edf1f5', card: '#f9fbfd', edge: '#d5dde7', ink: '#16202e', muted: '#536275', well: '#ffffff', wellEdge: '#c6d1df', btn: '#0f766e', btnHover: '#115e59', btnInk: '#ffffff', accent: '#0f766e', errBg: '#eef2f6', errEdge: '#cbd5e1', errInk: '#334155', font: 'system-ui,-apple-system,"Segoe UI",Roboto,sans-serif' },
+  { scheme: 'dark', bg: '#111316', card: '#191c21', edge: '#2a2f38', ink: '#eef1f5', muted: '#959fad', well: '#101216', wellEdge: '#323844', btn: '#e6eaf0', btnHover: '#ffffff', btnInk: '#111316', accent: '#9bb4d8', errBg: '#1f242c', errEdge: '#384152', errInk: '#cbd5e1', font: '-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif' },
+  { scheme: 'dark', bg: '#0f1615', card: '#16201e', edge: '#253532', ink: '#eaf1ef', muted: '#8fa5a0', well: '#0d1312', wellEdge: '#2e423e', btn: '#2c8a7b', btnHover: '#359e8d', btnInk: '#f4fbf9', accent: '#5db9a8', errBg: '#1b2826', errEdge: '#334a46', errInk: '#cbd5e1', font: 'system-ui,-apple-system,"Segoe UI",sans-serif' },
+  { scheme: 'light', bg: '#f4f2ef', card: '#fcfbfa', edge: '#e1dbd2', ink: '#25221d', muted: '#676158', well: '#f8f6f3', wellEdge: '#d2cbc0', btn: '#7c2d12', btnHover: '#63220c', btnInk: '#fffaf5', accent: '#9a3412', errBg: '#f3eee8', errEdge: '#d9cfc2', errInk: '#4a3d33', font: 'system-ui,-apple-system,"Segoe UI",sans-serif' },
 ];
 
 function hostHash(host) {
@@ -3757,47 +4746,67 @@ function disguiseFieldName(host = '') {
   return disguiseFields[(h >>> 7) % disguiseFields.length];
 }
 
+function faviconSvg(host = '') {
+  const h = hostHash(host);
+  const pal = disguisePalettes[(h >>> 4) % disguisePalettes.length];
+  const ch = (host.replace(/[^a-zA-Z0-9]/g, '')[0] || 'N').toUpperCase();
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="${pal.accent}"/><text x="16" y="21" text-anchor="middle" font-family="system-ui,sans-serif" font-size="16" font-weight="700" fill="#fff">${ch}</text></svg>`;
+}
+
 function escapeAttr(value) {
   return String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 }
 
+const disguiseInputIds = ['ref', 'idx', 'item', 'doc', 'code', 'key', 'entry', 'find'];
+const disguiseToggleIds = ['vis', 'show', 'eye', 'tgl', 'rev', 'sw', 'peek', 'mask'];
+const disguiseErrIds = ['msg', 'note', 'info', 'hint', 'stat', 'res'];
+
 function disguiseResponse(method, host = '', { errorKind = '', status = 200 } = {}) {
   const h = hostHash(host);
+  const ph = hostHash(host + ':css');
+  const p = String.fromCharCode(97 + (ph % 26)) + ((ph >>> 5) % 9 + 1) + '-';
   const arch = disguiseArchetypes[h % disguiseArchetypes.length];
-  const pal = disguisePalettes[(h >>> 3) % disguisePalettes.length];
-  const layout = (h >>> 11) % 3;
+  const pal = disguisePalettes[(h >>> 4) % disguisePalettes.length];
+  const layout = (h >>> 11) % 4;
   const field = disguiseFieldName(host);
+  const inputId = disguiseInputIds[(h >>> 13) % disguiseInputIds.length];
+  const toggleId = disguiseToggleIds[(h >>> 16) % disguiseToggleIds.length];
+  const errId = disguiseErrIds[(h >>> 19) % disguiseErrIds.length];
   const labelHost = escapeAttr(host ? host.split('.')[0].replace(/[^a-zA-Z0-9-]/g, '') || arch.eyebrow : arch.eyebrow);
   const error = errorKind === 'invalid' ? arch.invalid : errorKind === 'rate' ? arch.rate : errorKind === 'busy' ? arch.busy : '';
   const nonce = b64(random(18));
   const csp = "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'nonce-" + nonce + "'; style-src 'nonce-" + nonce + "'";
 
   const layoutCss = layout === 0
-    ? 'body{display:flex;align-items:center;justify-content:center;padding:24px}main{width:100%;max-width:420px;padding:32px;border-radius:14px;border:1px solid var(--edge);background:var(--card);box-shadow:0 10px 30px rgba(0,0,0,.06)}'
+    ? `body{display:flex;align-items:center;justify-content:center;padding:24px}main{width:100%;max-width:480px;padding:30px;border-radius:12px;border:1px solid var(--${p}e);background:var(--${p}c);box-shadow:0 8px 24px rgba(0,0,0,.05)}`
     : layout === 1
-      ? 'body{padding:clamp(32px,9vh,88px) 24px}main{max-width:520px;margin:0 auto;padding:28px 0;border-top:2px solid var(--accent)}'
-      : 'body{padding:0}header.bar{border-bottom:1px solid var(--edge);background:var(--card);padding:14px 24px;font-size:13px;color:var(--muted)}header.bar strong{color:var(--ink);font-weight:600;margin-right:10px}.wrap{max-width:440px;margin:clamp(40px,10vh,96px) auto;padding:0 24px}main{padding:28px;border:1px solid var(--edge);border-radius:10px;background:var(--card)}';
+      ? `body{padding:clamp(32px,8vh,76px) 24px}main{max-width:540px;margin:0 auto;padding:26px 0;border-top:2px solid var(--${p}a)}`
+      : layout === 2
+        ? `body{padding:0}header.${p}bar{border-bottom:1px solid var(--${p}e);background:var(--${p}c);padding:13px 24px;font-size:13px;color:var(--${p}m)}header.${p}bar strong{color:var(--${p}i);font-weight:600;margin-right:10px}.${p}wrap{max-width:500px;margin:clamp(36px,9vh,84px) auto;padding:0 24px}main{padding:26px;border:1px solid var(--${p}e);border-radius:10px;background:var(--${p}c)}`
+        : `body{display:flex;align-items:center;justify-content:center;padding:24px}main{width:100%;max-width:500px;padding:12px 0 12px 24px;border-left:3px solid var(--${p}a)}`;
 
-  const css = `:root{color-scheme:${pal.scheme};--bg:${pal.bg};--card:${pal.card};--edge:${pal.edge};--ink:${pal.ink};--muted:${pal.muted};--well:${pal.well};--well-edge:${pal.wellEdge};--btn:${pal.btn};--btn-hover:${pal.btnHover};--btn-ink:${pal.btnInk};--accent:${pal.accent};--err-bg:${pal.errBg};--err-edge:${pal.errEdge};--err-ink:${pal.errInk};font:15px/1.55 ${pal.font};background:var(--bg);color:var(--ink);-webkit-font-smoothing:antialiased}*,*::before,*::after{box-sizing:border-box}[hidden]{display:none!important}body{min-height:100vh;min-height:100svh;margin:0}h1,p,form{margin:0}${layoutCss}.tag{display:inline-block;margin-bottom:10px;font-size:11.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--accent)}h1{font-size:24px;font-weight:650;line-height:1.25;letter-spacing:-.02em}.desc{margin-top:8px;color:var(--muted);font-size:14.5px;line-height:1.58}form{margin-top:22px;display:grid;gap:12px}label{font-size:13px;font-weight:550;color:var(--ink);margin-bottom:-4px}.field{display:flex;align-items:center;gap:8px;min-height:46px;padding:4px 6px 4px 12px;border:1px solid var(--well-edge);border-radius:8px;background:var(--well)}.field:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 18%,transparent)}.field.inv{border-color:var(--err-ink)}input{flex:1 1 auto;min-width:0;min-height:36px;border:0;background:transparent;color:var(--ink);font:inherit;outline:none}.tog{flex:none;border:0;background:transparent;color:var(--muted);font:500 12.5px/1 inherit;padding:8px 10px;border-radius:6px;cursor:pointer}.tog:hover{color:var(--ink)}.err{padding:9px 12px;border:1px solid var(--err-edge);border-radius:8px;background:var(--err-bg);color:var(--err-ink);font-size:13px;line-height:1.45}.go{min-height:46px;padding:0 18px;border:0;border-radius:8px;background:var(--btn);color:var(--btn-ink);font:600 14.5px/1 inherit;cursor:pointer;transition:background-color 140ms ease}.go:hover{background:var(--btn-hover)}footer{margin-top:20px;padding-top:14px;border-top:1px solid var(--edge);font-size:12.5px;color:var(--muted);display:flex;justify-content:space-between;gap:12px}.site-id{overflow-wrap:anywhere}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.field input:focus-visible{outline:none}@media(max-width:480px){main{padding:22px 18px}.wrap{margin:32px auto;padding:0 16px}.go,.field{min-height:48px}}`;
+  const listHtml = arch.entries.map(([tag, text]) => `<li><span>${tag}</span>${text}</li>`).join('');
+  const css = `:root{color-scheme:${pal.scheme};--${p}bg:${pal.bg};--${p}c:${pal.card};--${p}e:${pal.edge};--${p}i:${pal.ink};--${p}m:${pal.muted};--${p}w:${pal.well};--${p}we:${pal.wellEdge};--${p}b:${pal.btn};--${p}bh:${pal.btnHover};--${p}bi:${pal.btnInk};--${p}a:${pal.accent};--${p}eb:${pal.errBg};--${p}ee:${pal.errEdge};--${p}ei:${pal.errInk};font:15px/1.55 ${pal.font};background:var(--${p}bg);color:var(--${p}i)}*,*::before,*::after{box-sizing:border-box}[hidden]{display:none!important}body{min-height:100vh;min-height:100svh;margin:0}h1,p,ul,form{margin:0}${layoutCss}.${p}tag{display:inline-block;margin-bottom:8px;font-size:11.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--${p}a)}h1{font-size:23px;font-weight:650;line-height:1.25;letter-spacing:-.02em}.${p}desc{margin-top:8px;color:var(--${p}m);font-size:14.5px;line-height:1.55}ul.${p}list{list-style:none;padding:0;margin:18px 0 0;border-top:1px solid var(--${p}e)}ul.${p}list li{display:flex;gap:12px;padding:9px 0;border-bottom:1px solid var(--${p}e);font-size:13.5px;color:var(--${p}m)}ul.${p}list span{flex:none;min-width:66px;font-weight:600;color:var(--${p}i)}form{margin-top:18px;display:grid;gap:10px}label{font-size:13px;font-weight:550;color:var(--${p}i)}.${p}fld{display:flex;align-items:center;gap:8px;min-height:44px;padding:3px 6px 3px 12px;border:1px solid var(--${p}we);border-radius:8px;background:var(--${p}w)}.${p}fld:focus-within{border-color:var(--${p}a)}input{flex:1 1 auto;min-width:0;min-height:34px;border:0;background:transparent;color:var(--${p}i);font:inherit;outline:none}.${p}tog{flex:none;border:0;background:transparent;color:var(--${p}m);font:500 12.5px/1 inherit;padding:7px 9px;border-radius:6px;cursor:pointer}.${p}tog:hover{color:var(--${p}i)}.${p}err{padding:9px 12px;border:1px solid var(--${p}ee);border-radius:8px;background:var(--${p}eb);color:var(--${p}ei);font-size:13px}.${p}go{min-height:44px;padding:0 18px;border:0;border-radius:8px;background:var(--${p}b);color:var(--${p}bi);font:600 14px/1 inherit;cursor:pointer}.${p}go:hover{background:var(--${p}bh)}footer{margin-top:18px;padding-top:12px;border-top:1px solid var(--${p}e);font-size:12.5px;color:var(--${p}m);display:flex;justify-content:space-between;gap:12px}@media(max-width:480px){main{padding:20px 16px}.${p}wrap{margin:28px auto;padding:0 16px}}`;
 
   const inner = `<main>
-  ${layout === 2 ? '' : `<p class="tag">${arch.eyebrow}</p>`}
+  ${layout === 2 ? '' : `<p class="${p}tag">${arch.eyebrow}</p>`}
   <h1>${arch.title}</h1>
-  <p class="desc">${arch.summary}</p>
+  <p class="${p}desc">${arch.summary}</p>
+  <ul class="${p}list">${listHtml}</ul>
   <form action="/" method="post">
-    <label for="k">${arch.label}</label>
-    <div class="field${errorKind === 'invalid' ? ' inv' : ''}">
-      <input id="k" name="${field}" type="password" maxlength="256" required autocomplete="current-password" placeholder="${arch.placeholder}"${error ? ' aria-describedby="m"' : ''}${errorKind === 'invalid' ? ' aria-invalid="true" autofocus' : ''}>
-      <button class="tog" type="button" id="t" aria-controls="k" aria-pressed="false" hidden>Show</button>
+    <label for="${inputId}">${arch.label}</label>
+    <div class="${p}fld">
+      <input id="${inputId}" name="${field}" type="password" required placeholder="${arch.placeholder}"${error ? ` aria-describedby="${errId}"` : ''}${errorKind === 'invalid' ? ' autofocus' : ''}>
+      <button class="${p}tog" type="button" id="${toggleId}" aria-controls="${inputId}" aria-pressed="false" hidden>Show</button>
     </div>
-    ${error ? `<p class="err" id="m" role="alert">${error}</p>` : ''}
-    <button class="go" type="submit">${arch.button}</button>
+    ${error ? `<p class="${p}err" id="${errId}" role="status">${error}</p>` : ''}
+    <button class="${p}go" type="submit">${arch.button}</button>
   </form>
-  <footer><span>${arch.footer}</span><span class="site-id">${labelHost}</span></footer>
+  <footer><span>${arch.footer}</span><span>${labelHost}</span></footer>
 </main>`;
 
   const wrapped = layout === 2
-    ? `<header class="bar"><strong>${labelHost}</strong>${arch.eyebrow}</header><div class="wrap">${inner}</div>`
+    ? `<header class="${p}bar"><strong>${labelHost}</strong>${arch.eyebrow}</header><div class="${p}wrap">${inner}</div>`
     : inner;
 
   const body = method === 'HEAD' ? null : `<!doctype html>
@@ -3810,11 +4819,11 @@ function disguiseResponse(method, host = '', { errorKind = '', status = 200 } = 
 </head>
 <body>
 ${wrapped}
-<script nonce="${nonce}">(${portalLoginSource})();</script>
+<script nonce="${nonce}">(${portalLoginSource})(${JSON.stringify(inputId)},${JSON.stringify(toggleId)});</script>
 </body>
 </html>`;
 
-  return disguiseHtmlResponse(body, csp, permissions + ', clipboard-read=(), clipboard-write=()', status);
+  return disguiseHtmlResponse(body, csp, status);
 }
 
 const bridgeSource = runBridge.toString();
